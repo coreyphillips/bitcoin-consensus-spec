@@ -8,7 +8,7 @@
     "core_version": "v32.1",
     "generator": "bcs-conformance 0.1.0 derive",
     "oracle": {
-      "build": "core v32.1 f0de87f040621468b956f01f526a43a010310501; target aarch64-apple-darwin; profile release (opt-level 3); c++: Apple clang version 21.0.0 (clang-2100.3.34.2); rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "build": "core v32.1 f0de87f040621468b956f01f526a43a010310501; target aarch64-apple-darwin; profile release (opt-level 3); c++: Apple clang version 21.0.0 (clang-2100.4.1.1); rustc 1.100.0 (0ef1bc386 2026-11-09)",
       "core_commit": "f0de87f040621468b956f01f526a43a010310501",
       "core_version": "v32.1",
       "extensions": [
@@ -26,7 +26,8 @@
         "pow_compact",
         "pow_check",
         "pow_next_work",
-        "signet_check"
+        "signet_check",
+        "network_params"
       ],
       "spec_version": "v32.1",
       "version": "0.1.0"
