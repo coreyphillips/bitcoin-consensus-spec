@@ -507,7 +507,7 @@ pub fn decode_inv(payload: &[u8]) -> Result<Vec<(u32, Hash256)>, DecodeError> {
 
 ## 14.5 A minimal synchronizing peer
 
-The function below connects to one peer, performs the handshake, downloads headers and blocks until the active tip equals `stop_at` (in headers-only mode, until the header `stop_at` is known), and answers `ping` and `getheaders` along the way. Without `stop_at`, it stops when the peer has no more headers (headers-only mode) or when nothing has happened for `idle_limit` seconds. Synchronization starts only after the node has accepted the peer's `version`, answered it with `verack` and received the peer's `verack`. Until then it ignores every other message, including a `verack` that arrives before the peer's `version`, and it ignores a second `version` at any time. It fails with an error if the handshake has not completed 60 seconds after the connection opened. Nothing the peer sends can move that deadline. It also fails with an error when it makes no progress for `idle_limit` seconds with a target still unreached or a `getheaders` request still unanswered, when the peer stops reading for `idle_limit` seconds, when the oldest block it has requested does not arrive within `BLOCK_DOWNLOAD_TIMEOUT_SECS` (10 minutes) of becoming the oldest, when the peer sends a block that cannot be decoded or that fails validation, when the peer sends a header that fails validation (other than one too far in the future), when the peer is pruned and the next block the node needs is older than it serves, and when the peer breaks the framing rules. It takes the peer's best block to be the start height from its `version`, or the last header the peer has sent if that is higher. The idle limit counts from the handshake, whether or not the peer has sent its last headers, so no peer can keep the node waiting forever. After a full batch of headers that was processed in full, the node asks for more with a locator starting from the batch's last header. If its previous such request already started from that header, with no request from the best header in between, it does not send it again. A batch that is dropped, or that stops at a header too far in the future, is not followed up. Headers whose first parent is unknown are not an answer. The node then asks from its best header, unless its last `getheaders` is still unanswered. While a target is unknown it asks for headers again every 10 seconds, because a peer that is itself still synchronizing does not announce new blocks. The target may be below the peer's tip. Once its header is known, only it and its ancestors are requested, and the target is checked after every message, so the blocks it asked for never carry the tip past the target. It is deliberately simple: one peer, one connection, blocking input and output. It is the reference behaviour the conformance suite's interop test exercises against Bitcoin Core; a production node adds multiple peers, peer discovery, retries elsewhere and persistence.
+The function below connects to one peer, performs the handshake, downloads headers and blocks until the active tip equals `stop_at` (in headers-only mode, until the header `stop_at` is known), and answers `ping` and `getheaders` along the way. Without `stop_at`, it stops when the peer has no more headers (headers-only mode) or when nothing has happened for `idle_limit` seconds. Synchronization starts only after the node has accepted the peer's `version`, answered it with `verack` and received the peer's `verack`. Until then it ignores every other message, including a `verack` that arrives before the peer's `version`, and it ignores a second `version` at any time. A target the node already has is reached only when the handshake completes. The node then sends `ping` instead of `getheaders`, and returns at the `pong` that echoes its nonce. Until that `pong` it answers `ping` and ignores everything else. Returning at once could close the connection before the peer has processed the node's `verack`, and Bitcoin Core drops the unprocessed messages of a peer that has disconnected. It fails with an error if the handshake has not completed 60 seconds after the connection opened. Nothing the peer sends can move that deadline. It also fails with an error when it makes no progress for `idle_limit` seconds with a target still unreached, a `getheaders` request still unanswered or that `ping` still unanswered, when the peer stops reading for `idle_limit` seconds, when the oldest block it has requested does not arrive within `BLOCK_DOWNLOAD_TIMEOUT_SECS` (10 minutes) of becoming the oldest, when the peer sends a block that cannot be decoded or that fails validation, when the peer sends a header that fails validation (other than one too far in the future), when the peer is pruned and the next block the node needs is older than it serves, and when the peer breaks the framing rules. It takes the peer's best block to be the start height from its `version`, or the last header the peer has sent if that is higher. The idle limit counts from the handshake, whether or not the peer has sent its last headers, so no peer can keep the node waiting forever. After a full batch of headers that was processed in full, the node asks for more with a locator starting from the batch's last header. If its previous such request already started from that header, with no request from the best header in between, it does not send it again. A batch that is dropped, or that stops at a header too far in the future, is not followed up. Headers whose first parent is unknown are not an answer. The node then asks from its best header, unless its last `getheaders` is still unanswered. While a target is unknown it asks for headers again every 10 seconds, because a peer that is itself still synchronizing does not announce new blocks. The target may be below the peer's tip. Once its header is known, only it and its ancestors are requested, and the target is checked after every message, so the blocks it asked for never carry the tip past the target. It is deliberately simple: one peer, one connection, blocking input and output. It is the reference behaviour the conformance suite's interop test exercises against Bitcoin Core; a production node adds multiple peers, peer discovery, retries elsewhere and persistence.
 
 ```rust
 /// Outcome of a successful synchronization run.
@@ -606,11 +606,13 @@ pub fn sync_from_peer(state: &mut ChainState, address: &str, stop_at: Option<Has
         Some(target) => state.tree.get(&target).is_some(),
         None => false,
     };
+    // Set when the handshake completes with the target already reached. The node then waits for the
+    // `pong` to its `ping`: closing at once can beat the peer to the node's `verack`, and Bitcoin Core
+    // drops the messages it has not yet processed from a peer that has disconnected.
+    let mut awaiting_pong = false;
+    let ping_nonce = &nonce[8..16];
 
     loop {
-        if reached(state) {
-            return Ok(SyncEnd::ReachedTarget);
-        }
         let progress_before = (state.best_header().hash, state.tip().hash);
         // Read what is available; check each frame header as soon as it is complete.
         let mut chunk = [0u8; 65536];
@@ -657,17 +659,25 @@ pub fn sync_from_peer(state: &mut ChainState, address: &str, stop_at: Option<Has
                     stream.set_write_timeout(Some(Duration::from_secs(idle_limit)))?;
                     // The idle limit counts from here.
                     last_progress = Instant::now();
-                    request_headers(state, &mut stream, &state.best_header().hash)?;
-                    requested_headers = true;
-                    last_headers_request = Instant::now();
+                    if reached(state) {
+                        send(&mut stream, "ping", ping_nonce)?;
+                        awaiting_pong = true;
+                    } else {
+                        request_headers(state, &mut stream, &state.best_header().hash)?;
+                        requested_headers = true;
+                        last_headers_request = Instant::now();
+                    }
                 }
                 // Anything else before `verack` is ignored (14.2).
                 _ if !handshake_done => {}
+                "pong" if awaiting_pong && message.payload.get(..8) == Some(ping_nonce) => return Ok(SyncEnd::ReachedTarget),
                 "ping" => {
                     if let Some(nonce) = message.payload.get(..8) {
                         send(&mut stream, "pong", nonce)?;
                     }
                 }
+                // Nothing may move the tip off the target while the node waits for its `pong`.
+                _ if awaiting_pong => {}
                 "getheaders" => {
                     if let Ok((locator, stop)) = decode_getheaders(&message.payload) {
                         if let Some(headers) = answer_getheaders(&state.tree, &locator, &stop) {
@@ -758,7 +768,7 @@ pub fn sync_from_peer(state: &mut ChainState, address: &str, stop_at: Option<Has
                 _ => {}
             }
             // One read can complete several messages. Stop before a later one moves the tip past the target.
-            if reached(state) {
+            if handshake_done && !awaiting_pong && reached(state) {
                 return Ok(SyncEnd::ReachedTarget);
             }
         }
@@ -830,6 +840,7 @@ pub fn sync_from_peer(state: &mut ChainState, address: &str, stop_at: Option<Has
             return match stop_at {
                 None if !requested_headers => Ok(SyncEnd::Idle),
                 None => Err(Error::new(ErrorKind::TimedOut, "getheaders not answered")),
+                Some(_) if awaiting_pong => Err(Error::new(ErrorKind::TimedOut, "ping not answered")),
                 Some(_) => Err(Error::new(ErrorKind::TimedOut, "no progress towards the target block")),
             };
         }
@@ -852,7 +863,7 @@ Default ports are in chapter 12. Peer discovery is not part of consensus; any so
 
 ## 14.7 Tests
 
-Three tests play a peer that never lets the synchronization finish on its own: one that never answers `getheaders`, one that answers every `getheaders` with the same 2,000 headers, and one that stops reading. `sync_from_peer` must return once its idle limit has passed. One plays an honest peer whose chain forks 2,100 headers below the node's best header and has more work: the node must end with the peer's tip as its best header. Another plays a peer that extends its chain after the node has asked from that chain's last header, then announces it with an `inv`: the node must follow the batch that again ends at that header. Two more play a peer that sends a header before the handshake completes: one sends it before its `verack`, the other sends `verack` and the header before its `version`. The node must take neither header. One checks the command field rule of section 14.1: `decode_frame` drops each kind of malformed field, and a node whose peer answers `getheaders` with a header in a frame whose command field is `headers`, four zero bytes and `x` must not take it. One times blocks in flight on a simulated clock: 16 blocks requested together, each delivered just inside `BLOCK_DOWNLOAD_TIMEOUT_SECS` after the one before, must never time out, while a block that waits the whole limit from its request must, even when a block requested after it has arrived. One plays a peer that answers `getheaders` with a header that fails validation. The node must fail for a `time-too-old` header, keeping the header before it, and for a header with invalid proof of work, but not for a header too far in the future. One plays a peer that announces a header whose parent the node lacks: the node must ask again from its best header and end with the announced header. When such a header is the only answer to `getheaders`, the node must not ask a second time. One plays a pruned peer with 300 headers: the node must fail without asking it for a block. It then plays a pruned peer whose best block is at height 5, while the node has 700 headers: the node must ask it for the blocks up to 5. The last two serve headers from a chain of 2,001 connected blocks, with a side branch and two headers past the active tip. One calls `answer_getheaders` for each rule of section 14.3. The other plays a peer that sends `getheaders` to the node, including one that gets no answer and one that cannot be decoded, and checks the bytes of every `headers` message the node sends back.
+Three tests play a peer that never lets the synchronization finish on its own: one that never answers `getheaders`, one that answers every `getheaders` with the same 2,000 headers, and one that stops reading. `sync_from_peer` must return once its idle limit has passed. One gives the node its starting tip, genesis, as the target, in both modes. The node must complete the handshake, send `ping` and ask for nothing else, and it must stop at the `pong`, or fail at the idle limit when no `pong` comes. One plays an honest peer whose chain forks 2,100 headers below the node's best header and has more work: the node must end with the peer's tip as its best header. Another plays a peer that extends its chain after the node has asked from that chain's last header, then announces it with an `inv`: the node must follow the batch that again ends at that header. Two more play a peer that sends a header before the handshake completes: one sends it before its `verack`, the other sends `verack` and the header before its `version`. The node must take neither header. One checks the command field rule of section 14.1: `decode_frame` drops each kind of malformed field, and a node whose peer answers `getheaders` with a header in a frame whose command field is `headers`, four zero bytes and `x` must not take it. One times blocks in flight on a simulated clock: 16 blocks requested together, each delivered just inside `BLOCK_DOWNLOAD_TIMEOUT_SECS` after the one before, must never time out, while a block that waits the whole limit from its request must, even when a block requested after it has arrived. One plays a peer that answers `getheaders` with a header that fails validation. The node must fail for a `time-too-old` header, keeping the header before it, and for a header with invalid proof of work, but not for a header too far in the future. One plays a peer that announces a header whose parent the node lacks: the node must ask again from its best header and end with the announced header. When such a header is the only answer to `getheaders`, the node must not ask a second time. One plays a pruned peer with 300 headers: the node must fail without asking it for a block. It then plays a pruned peer whose best block is at height 5, while the node has 700 headers: the node must ask it for the blocks up to 5. The last two serve headers from a chain of 2,001 connected blocks, with a side branch and two headers past the active tip. One calls `answer_getheaders` for each rule of section 14.3. The other plays a peer that sends `getheaders` to the node, including one that gets no answer and one that cannot be decoded, and checks the bytes of every `headers` message the node sends back.
 
 ```rust
 #[cfg(test)]
@@ -958,6 +969,31 @@ mod sync_tests {
         for stop_at in [None, Some([1u8; 32])] {
             let (end, _) = sync(scripted_peer(handshake(&[]), |_, _| {}), stop_at, 1, true);
             assert_eq!(end.unwrap_err().kind(), ErrorKind::TimedOut);
+        }
+    }
+
+    #[test]
+    fn a_target_at_the_starting_tip_is_reached_after_the_handshake() {
+        let params = regtest().params;
+        let (magic, genesis) = (params.magic, params.genesis.header.hash());
+        for (answers_ping, download_blocks) in [(true, true), (true, false), (false, true)] {
+            let (sender, received) = mpsc::channel();
+            let address = scripted_peer(handshake(&[]), move |stream, message| {
+                let _ = sender.send(message.command.clone());
+                if answers_ping && message.command == "ping" {
+                    let _ = stream.write_all(&encode_message(magic, "pong", &message.payload));
+                }
+            });
+            let (end, state) = sync(address, Some(genesis), 1, download_blocks);
+            if answers_ping {
+                assert_eq!(end.unwrap(), SyncEnd::ReachedTarget);
+            } else {
+                let error = end.unwrap_err();
+                assert_eq!((error.kind(), error.to_string()), (ErrorKind::TimedOut, "ping not answered".to_string()));
+            }
+            assert_eq!(state.tip().hash, genesis);
+            // The node completes the handshake, asks for nothing, and stops at the `pong`.
+            assert_eq!(received.try_iter().collect::<Vec<_>>(), ["sendheaders", "verack", "ping"]);
         }
     }
 
