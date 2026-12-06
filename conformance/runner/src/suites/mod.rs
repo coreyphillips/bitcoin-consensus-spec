@@ -205,18 +205,22 @@ fn required_ops(items: &[Item]) -> Vec<&'static str> {
     ops
 }
 
-/// Runs a script suite in the given mode.
-pub fn run_script_suite(ctx: &mut Ctx, paths: &Paths, mode: Mode) -> Result<(), String> {
+/// Runs a script suite in the given mode, sharding vector items across up to `jobs` harness
+/// processes. Returns the number of restarts across the extra worker harnesses.
+pub fn run_script_suite_parallel(
+    ctx: &mut Ctx,
+    paths: &Paths,
+    mode: Mode,
+    harness_cmd: &str,
+    timeout: std::time::Duration,
+    jobs: usize,
+) -> Result<u32, String> {
     let items = load_items(ctx.suite, &paths.vectors)?;
     if !required_ops(&items).iter().any(|op| ctx.supports(op)) {
         return Err("the harness supports none of this suite's operations".into());
     }
-    match mode {
-        Mode::Raw => {
-            for item in &items {
-                run_raw_item(ctx, item, &mut |ctx, q, f| ctx.script(&q.query, f));
-            }
-        }
+    let derived = match mode {
+        Mode::Raw => None,
         Mode::Derived => {
             let (source, file_name) = script_source(ctx.suite).unwrap();
             let file = DerivedFile::load(&paths.derived.join(file_name)).map_err(|e| {
@@ -238,12 +242,86 @@ pub fn run_script_suite(ctx: &mut Ctx, paths: &Paths, mode: Mode) -> Result<(), 
                     file.source_sha256
                 ));
             }
-            for item in &items {
-                run_derived_item(ctx, item, &file)?;
+            Some(file)
+        }
+    };
+    let workers = jobs.min(items.len()).max(1);
+    if workers <= 1 {
+        for item in &items {
+            match &derived {
+                None => run_raw_item(ctx, item, &mut |ctx, q, f| ctx.script(&q.query, f)),
+                Some(file) => run_derived_item(ctx, item, file)?,
             }
         }
+        return Ok(0);
     }
-    Ok(())
+    let mut extra = Vec::with_capacity(workers - 1);
+    for _ in 1..workers {
+        extra.push(crate::harness::Harness::start(harness_cmd, timeout)?);
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let suite = ctx.suite;
+    let verbose = ctx.verbose;
+    let items_ref = items.as_slice();
+    let derived_ref = derived.as_ref();
+    let mut first_err: Option<String> = None;
+    let mut extra_restarts = 0u32;
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(extra.len());
+        for mut h in extra {
+            let next = &next;
+            handles.push(s.spawn(move || {
+                let mut wctx = Ctx::new(&mut h, suite, verbose);
+                let mut err = None;
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= items_ref.len() {
+                        break;
+                    }
+                    let item = &items_ref[i];
+                    match derived_ref {
+                        None => run_raw_item(&mut wctx, item, &mut |c, q, f| c.script(&q.query, f)),
+                        Some(file) => {
+                            if let Err(e) = run_derived_item(&mut wctx, item, file) {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let restarts = h.restarts();
+                (wctx.stats, restarts, err)
+            }));
+        }
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= items_ref.len() {
+                break;
+            }
+            let item = &items_ref[i];
+            match derived_ref {
+                None => run_raw_item(ctx, item, &mut |c, q, f| c.script(&q.query, f)),
+                Some(file) => {
+                    if let Err(e) = run_derived_item(ctx, item, file) {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        for handle in handles {
+            let (wstats, wrestarts, werr) = handle.join().expect("script suite worker panicked");
+            ctx.stats.merge(wstats);
+            extra_restarts += wrestarts;
+            if first_err.is_none() {
+                first_err = werr;
+            }
+        }
+    });
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(extra_restarts),
+    }
 }
 
 /// Raw mode for one item: the `tx_check` expectation and every raw script expectation.

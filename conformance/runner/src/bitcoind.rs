@@ -3,18 +3,27 @@
 
 use crate::process::{self, Group};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+static PORT_LOCK: Mutex<()> = Mutex::new(());
+static PORT_CALLS: AtomicU32 = AtomicU32::new(0);
+
 /// Picks `count` distinct TCP ports in `range` that nothing listens on (127.0.0.1), starting at
-/// an offset derived from the process id so concurrent runs rarely collide.
+/// an offset derived from the process id and a rolling call counter so concurrent threads and
+/// runs rarely collide.
 pub fn free_ports(range: (u16, u16), count: usize, avoid: &[u16]) -> Result<Vec<u16>, String> {
+    let _guard = PORT_LOCK.lock().unwrap();
     let (lo, hi) = range;
+    let seed = std::process::id()
+        .wrapping_add(PORT_CALLS.fetch_add(1, Ordering::Relaxed).wrapping_mul(31));
     let mut ports = Vec::new();
-    for port in port_order(range, std::process::id()) {
+    for port in port_order(range, seed) {
         if avoid.contains(&port) || ports.contains(&port) {
             continue;
         }
@@ -121,12 +130,72 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
+/// Reads one HTTP response from `reader`. Returns `(status_code, body, keep_alive)`.
+fn read_http_response(
+    reader: &mut BufReader<TcpStream>,
+    method: &str,
+) -> Result<(String, Vec<u8>, bool), String> {
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("{method}: {e}"))?;
+    if n == 0 {
+        return Err(format!("{method}: connection closed"));
+    }
+    let http10 = status_line.starts_with("HTTP/1.0");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+    let mut content_length: Option<usize> = None;
+    let mut keep_alive = !http10;
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("{method}: {e}"))?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = val.trim().parse::<usize>().ok();
+            } else if name.eq_ignore_ascii_case("connection") {
+                let lower = val.to_ascii_lowercase();
+                if lower.contains("close") {
+                    keep_alive = false;
+                } else if lower.contains("keep-alive") {
+                    keep_alive = true;
+                }
+            }
+        }
+    }
+    let payload = if let Some(len) = content_length {
+        let mut buf = vec![0u8; len];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("{method}: {e}"))?;
+        buf
+    } else {
+        keep_alive = false;
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("{method}: {e}"))?;
+        buf
+    };
+    Ok((status, payload, keep_alive))
+}
+
 pub struct Bitcoind {
     /// Registered with [`process::spawn`], so a signal that ends the runner ends bitcoind too.
     child: Option<Group>,
     pub p2p_port: u16,
     pub rpc_port: u16,
     auth: String,
+    /// Persistent HTTP/1.1 keep-alive connection for JSON-RPC calls.
+    conn: Mutex<Option<BufReader<TcpStream>>>,
 }
 
 impl Bitcoind {
@@ -183,6 +252,7 @@ impl Bitcoind {
             p2p_port,
             rpc_port,
             auth: String::new(),
+            conn: Mutex::new(None),
         };
         let deadline = Instant::now() + Duration::from_secs(120);
         let cookie = datadir.join("regtest/.cookie");
@@ -218,53 +288,81 @@ impl Bitcoind {
         }
     }
 
-    /// One JSON-RPC call. Returns the `result`, or the error message.
+    /// One JSON-RPC call over a persistent HTTP/1.1 keep-alive connection. Returns the `result`,
+    /// or the error message.
     pub fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         let body =
             json!({"jsonrpc": "1.0", "id": 1, "method": method, "params": params}).to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.rpc_port))
-            .map_err(|e| format!("{method}: {e}"))?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(1800)))
-            .ok();
         let request = format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Basic {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Basic {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
             self.rpc_port,
             self.auth,
             body.len()
         );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| format!("{method}: {e}"))?;
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .map_err(|e| format!("{method}: {e}"))?;
-        let text = String::from_utf8_lossy(&response);
-        let (head, payload) = text
-            .split_once("\r\n\r\n")
-            .ok_or_else(|| format!("{method}: malformed HTTP response"))?;
-        let status = head.split_whitespace().nth(1).unwrap_or("");
-        let v: Value = serde_json::from_str(payload.trim()).map_err(|_| {
-            format!(
-                "{method}: HTTP {status}: {}",
-                payload.trim().chars().take(200).collect::<String>()
-            )
-        })?;
-        if !v["error"].is_null() {
-            return Err(format!(
-                "{method}: {}",
-                v["error"]["message"]
-                    .as_str()
-                    .unwrap_or(&v["error"].to_string())
-            ));
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let cached = self.conn.lock().unwrap().take();
+            let reused = cached.is_some();
+            let mut reader = match cached {
+                Some(r) => r,
+                None => {
+                    let stream = TcpStream::connect(("127.0.0.1", self.rpc_port))
+                        .map_err(|e| format!("{method}: {e}"))?;
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1800)))
+                        .ok();
+                    BufReader::new(stream)
+                }
+            };
+            let send_res = reader
+                .get_mut()
+                .write_all(request.as_bytes())
+                .and_then(|()| reader.get_mut().flush())
+                .map_err(|e| format!("{method}: {e}"));
+            if let Err(e) = send_res {
+                last_err = e;
+                if attempt == 0 && reused {
+                    continue;
+                }
+                return Err(last_err);
+            }
+            let (status, payload, keep_alive) = match read_http_response(&mut reader, method) {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = e;
+                    if attempt == 0 && reused {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+            if keep_alive {
+                *self.conn.lock().unwrap() = Some(reader);
+            }
+            let payload_text = String::from_utf8_lossy(&payload);
+            let v: Value = serde_json::from_str(payload_text.trim()).map_err(|_| {
+                format!(
+                    "{method}: HTTP {status}: {}",
+                    payload_text.trim().chars().take(200).collect::<String>()
+                )
+            })?;
+            if !v["error"].is_null() {
+                return Err(format!(
+                    "{method}: {}",
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap_or(&v["error"].to_string())
+                ));
+            }
+            return Ok(v["result"].clone());
         }
-        Ok(v["result"].clone())
+        Err(last_err)
     }
 
     /// Stops the node: RPC `stop`, then [`process::end`] if it still runs 60 seconds later.
     pub fn stop(&mut self) {
         let _ = self.rpc("stop", json!([]));
+        let _ = self.conn.lock().unwrap().take();
         if let Some(mut child) = self.child.take() {
             let deadline = Instant::now() + Duration::from_secs(60);
             while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {

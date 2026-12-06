@@ -214,6 +214,25 @@ impl Stats {
     pub fn rule(&mut self, rule: &str, count: u64) {
         *self.rules.entry(rule.to_string()).or_default() += count;
     }
+
+    /// Merges counters from a worker thread into `self`.
+    pub fn merge(&mut self, other: Stats) {
+        self.cases += other.cases;
+        self.passed += other.passed;
+        self.failed += other.failed;
+        self.known += other.known;
+        self.l2_checked += other.l2_checked;
+        self.l2_mismatches += other.l2_mismatches;
+        self.unsupported += other.unsupported;
+        for (rule, count) in other.rules {
+            *self.rules.entry(rule).or_default() += count;
+        }
+        if self.error.is_none() {
+            self.error = other.error;
+        }
+        self.details.extend(other.details);
+        self.summary.extend(other.summary);
+    }
 }
 
 /// Executes checks for one suite against a harness and keeps the statistics.

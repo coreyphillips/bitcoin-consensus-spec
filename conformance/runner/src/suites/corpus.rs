@@ -900,12 +900,36 @@ pub fn replay_file(
 }
 
 /// Runs the suite over every corpus file. With `fail_on_tips`, every tip set compared is a check.
+#[cfg(test)]
 pub fn run(
     ctx: &mut Ctx,
     paths: &[PathBuf],
     restart_shortcut: bool,
     fail_on_tips: bool,
 ) -> Result<(), String> {
+    run_parallel(
+        ctx,
+        paths,
+        restart_shortcut,
+        fail_on_tips,
+        "",
+        std::time::Duration::ZERO,
+        1,
+    )
+    .map(|_| ())
+}
+
+/// Runs the suite over every corpus file, sharding files across up to `jobs` harness processes.
+/// Returns the number of restarts across the extra worker harnesses.
+pub fn run_parallel(
+    ctx: &mut Ctx,
+    paths: &[PathBuf],
+    restart_shortcut: bool,
+    fail_on_tips: bool,
+    harness_cmd: &str,
+    timeout: std::time::Duration,
+    jobs: usize,
+) -> Result<u32, String> {
     let files = corpus_files(paths)?;
     if files.is_empty() {
         let where_ = paths
@@ -926,14 +950,65 @@ pub fn run(
     if !missing.is_empty() {
         return Err(format!("the harness does not list {}", missing.join(", ")));
     }
+    let workers = jobs.min(files.len()).max(1);
+    let mut extra_restarts = 0u32;
+    let file_results: Vec<FileResult> = if workers <= 1 {
+        files
+            .iter()
+            .map(|file| replay_file(ctx, file, restart_shortcut, fail_on_tips))
+            .collect()
+    } else {
+        let mut extra = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            extra.push(crate::harness::Harness::start(harness_cmd, timeout)?);
+        }
+        let slots: Vec<std::sync::Mutex<Option<FileResult>>> =
+            (0..files.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let verbose = ctx.verbose;
+        let files_ref = files.as_slice();
+        let slots_ref = slots.as_slice();
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(extra.len());
+            for mut h in extra {
+                let next = &next;
+                handles.push(s.spawn(move || {
+                    let mut wctx = Ctx::new(&mut h, "corpus", verbose);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= files_ref.len() {
+                            break;
+                        }
+                        let fr = replay_file(&mut wctx, &files_ref[i], restart_shortcut, fail_on_tips);
+                        *slots_ref[i].lock().unwrap() = Some(fr);
+                    }
+                    h.restarts()
+                }));
+            }
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= files_ref.len() {
+                    break;
+                }
+                let fr = replay_file(ctx, &files_ref[i], restart_shortcut, fail_on_tips);
+                *slots_ref[i].lock().unwrap() = Some(fr);
+            }
+            for handle in handles {
+                extra_restarts += handle.join().expect("corpus worker panicked");
+            }
+        });
+        slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap().expect("corpus slot populated"))
+            .collect()
+    };
     ctx.stats.details.push(format!(
         "{:<44} {:>7} {:>11} {:>11} {:>9} {:>9} {:>6} {:>8}",
         "corpus file", "checks", "L0 normat.", "L0 other", "L1 tips", "L2 utxo", "errors", "time"
     ));
     let mut totals = FileResult::default();
     let mut summary = Vec::new();
-    for file in &files {
-        let fr = replay_file(ctx, file, restart_shortcut, fail_on_tips);
+    for (file, fr) in files.iter().zip(file_results) {
         // The directory says which kind of scenario a file is (blocks/ holds the recorded runs).
         let dir = file
             .parent()
@@ -1135,7 +1210,7 @@ pub fn run(
             "level 1 (chain tips) is reported only; it fails the run with --fail-on-tips".into(),
         );
     }
-    Ok(())
+    Ok(extra_restarts)
 }
 
 #[cfg(test)]
