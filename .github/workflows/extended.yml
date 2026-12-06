@@ -96,6 +96,12 @@ jobs:
   mutation:
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    # Every mutant belongs to exactly one job, including when the inventory grows.
+    # Each job verifies the unmodified reference before testing its own copies.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Rust, the release rust-toolchain.toml names
@@ -103,4 +109,7 @@ jobs:
       - name: Build the reference and the runner
         run: cargo build --release
       - name: Mutation audit
-        run: python3 conformance/mutation/run.py --jobs "$(nproc)"
+        env:
+          INDEX: ${{ strategy.job-index }}
+          COUNT: ${{ strategy.job-total }}
+        run: python3 conformance/mutation/run.py --jobs "$(nproc)" --shard "$INDEX" "$COUNT"

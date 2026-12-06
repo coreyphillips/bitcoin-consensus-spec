@@ -14,6 +14,11 @@ python3 conformance/mutation/run.py --kind block --only bip30-never
 python3 conformance/mutation/run.py --items             # the Appendix A items no mutant breaks
 ```
 
+CI distributes the audit across eight jobs. To reproduce the first job, use
+`python3 conformance/mutation/run.py --shard 0 8`. The index starts at zero.
+Each job checks the unmodified reference for the kinds it runs. Without
+`--shard` the command runs the full selection.
+
 Verdicts:
 
 | Verdict | Meaning |
