@@ -56,6 +56,7 @@ RUN OPTIONS:
   --vectors DIR       Vector directory (default: conformance/vectors)
   --derived DIR       Derived vector directory (default: <vectors>/derived)
   --timeout SECS      Seconds to wait for each harness response (default: 120)
+  --jobs N, -j N      Parallel workers for script suites, corpus, interop and peer-sync (default: 1)
   --json FILE         Also write the counts of the table to FILE as JSON, with each corpus file's
                       counts (.github/check_doc_numbers.py compares them with the documents)
 
@@ -118,6 +119,7 @@ struct Options {
     vectors: Option<PathBuf>,
     derived: Option<PathBuf>,
     timeout: Duration,
+    jobs: usize,
     corpus: Vec<PathBuf>,
     restart_shortcut: bool,
     peer: Option<String>,
@@ -161,6 +163,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         vectors: None,
         derived: None,
         timeout: Duration::from_secs(120),
+        jobs: 1,
         corpus: Vec::new(),
         restart_shortcut: false,
         peer: None,
@@ -220,6 +223,16 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--vectors" => o.vectors = Some(PathBuf::from(value(&mut i, a)?)),
             "--derived" => o.derived = Some(PathBuf::from(value(&mut i, a)?)),
             "--timeout" => o.timeout = secs(value(&mut i, a)?, a)?,
+            "--jobs" | "-j" => {
+                let v = value(&mut i, a)?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("{a} takes a positive integer"))?;
+                if n == 0 {
+                    return Err(format!("{a} must be at least 1"));
+                }
+                o.jobs = n;
+            }
             "--corpus" => o.corpus.push(PathBuf::from(value(&mut i, a)?)),
             "--restart-shortcut" => o.restart_shortcut = true,
             "--peer" => o.peer = Some(value(&mut i, a)?),
@@ -472,6 +485,7 @@ fn cmd_run(opts: &Options) -> ExitCode {
         );
     }
     let mut results: Vec<(&str, Stats, Duration)> = Vec::new();
+    let mut extra_restarts = 0u32;
     for suite in selected {
         let started = Instant::now();
         if suite == "interop" {
@@ -483,6 +497,7 @@ fn cmd_run(opts: &Options) -> ExitCode {
                 node_timeout: opts.node_timeout,
                 keep_temp: opts.keep_temp,
                 v2transport: opts.v2transport,
+                jobs: opts.jobs,
             };
             let mut stats = Stats::default();
             if let Err(e) = suites::interop::run(&mut stats, opts.verbose, &cfg) {
@@ -500,6 +515,7 @@ fn cmd_run(opts: &Options) -> ExitCode {
                 node_timeout: opts.node_timeout,
                 keep_temp: opts.keep_temp,
                 ibd_limit: opts.ibd_limit,
+                jobs: opts.jobs,
             };
             let mut stats = Stats::default();
             if let Err(e) = suites::peer_sync::run(&mut stats, opts.verbose, &cfg) {
@@ -528,12 +544,14 @@ fn cmd_run(opts: &Options) -> ExitCode {
             "signet" => suites::custom::run(&mut ctx, &paths.vectors, "signet"),
             "params" => suites::custom::run(&mut ctx, &paths.vectors, "params"),
             "block-connect" => suites::custom::run(&mut ctx, &paths.vectors, "block-connect"),
-            "corpus" => suites::corpus::run(
+            "corpus" => suites::corpus::run_parallel(
                 &mut ctx,
                 &corpus_suite_paths(opts, &paths),
                 opts.restart_shortcut,
                 opts.fail_on_tips,
-            ),
+                opts.jobs,
+            )
+            .map(|r| extra_restarts += r),
             "headers-live" => {
                 let cfg = suites::headers_live::Config {
                     peer: opts.peer.clone().unwrap(),
@@ -543,7 +561,8 @@ fn cmd_run(opts: &Options) -> ExitCode {
                 };
                 suites::headers_live::run(&mut ctx, &cfg)
             }
-            _ => suites::run_script_suite(&mut ctx, &paths, mode),
+            _ => suites::run_script_suite_parallel(&mut ctx, &paths, mode, opts.jobs)
+                .map(|r| extra_restarts += r),
         };
         let mut stats = ctx.stats;
         if let Err(e) = outcome {
@@ -551,7 +570,7 @@ fn cmd_run(opts: &Options) -> ExitCode {
         }
         results.push((suite, stats, started.elapsed()));
     }
-    let restarts = harness.as_ref().map_or(0, |h| h.restarts());
+    let restarts = harness.as_ref().map_or(0, |h| h.restarts()) + extra_restarts;
     drop(harness);
     let mode_name = if opts.raw { "raw" } else { "derived" };
     let failed = print_report(&results, mode_name, opts.fail_on_level2, &[]);
@@ -927,6 +946,21 @@ mod tests {
     use crate::check::Stats;
     use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn jobs_defaults_to_one_and_accepts_only_positive_counts() {
+        assert_eq!(super::parse_args(&[]).unwrap().jobs, 1);
+        for flag in ["--jobs", "-j"] {
+            assert_eq!(
+                super::parse_args(&[flag.into(), "3".into()]).unwrap().jobs,
+                3
+            );
+            assert!(super::parse_args(&[flag.into()]).is_err());
+            for bad in ["0", "-1", "1.5", "all"] {
+                assert!(super::parse_args(&[flag.into(), bad.into()]).is_err());
+            }
+        }
+    }
 
     #[test]
     fn the_json_summary_has_the_table_and_the_suites_own_fields() {

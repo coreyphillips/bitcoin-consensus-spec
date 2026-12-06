@@ -255,6 +255,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--kind", choices=["script", "block"])
     parser.add_argument("--only", help="comma-separated mutant names")
+    parser.add_argument("--shard", type=int, nargs=2, metavar=("INDEX", "COUNT"),
+                        help="run every COUNT-th mutant starting at zero-based INDEX")
     parser.add_argument("--items", action="store_true",
                         help="print the Appendix A items that no mutant names, and exit")
     opts = parser.parse_args()
@@ -283,6 +285,11 @@ def main():
             raise SystemExit("no %smutant named %s" % (
                 opts.kind + " " if opts.kind else "", ", ".join(sorted(unknown))))
         mutants = [m for m in mutants if m["name"] in names]
+    if opts.shard:
+        index, count = opts.shard
+        if not 0 <= index < count <= len(mutants):
+            parser.error("--shard requires 0 <= INDEX < COUNT <= number of selected mutants")
+        mutants = mutants[index::count]
     kinds = [k for k in EVALUATE if any(m["kind"] == k for m in mutants)]
     files = tracked_files()
     unexpected = 0

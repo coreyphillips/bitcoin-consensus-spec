@@ -57,7 +57,7 @@ jobs:
       # The reference node keeps a UTXO set, so a missing hash_serialized_3 is a regression.
       - name: Interop, the reference node next to bitcoind
         run: |
-          ./target/release/bcs-conformance interop --bitcoind "$BITCOIND" --fail-on-level2 \
+          ./target/release/bcs-conformance interop --jobs "$(nproc)" --bitcoind "$BITCOIND" --fail-on-level2 \
             --node "$PWD/target/release/reference-node --network {network} --connect {peer} --stop-at {stop_at} --options {options}"
 
   peer-sync:
@@ -80,14 +80,14 @@ jobs:
         run: cargo build --release -p conformance-runner
       - name: Peer-sync, Bitcoin Core as the node
         run: |
-          ./target/release/bcs-conformance peer-sync --bitcoind "$BITCOIND" --ibd-limit "$IBD_LIMIT" --sync-node \
+          ./target/release/bcs-conformance peer-sync --jobs "$(nproc)" --bitcoind "$BITCOIND" --ibd-limit "$IBD_LIMIT" --sync-node \
             "python3 $PWD/conformance/recorder/core_sync_node.py --bitcoind $BITCOIND --network {network} --datadir {datadir} --peer {peer} --options {options}"
       # Core uses BIP324 version 2 above and never drops a manual peer, so this runs the
       # runner's version 1 listener, and its handling of a node that connects again, on the
       # scenarios that have damaged copies of chain blocks (follow mode only, to keep it short).
       - name: Peer-sync over version 1, each node dropping the runner once
         run: |
-          ./target/release/bcs-conformance peer-sync --bitcoind "$BITCOIND" --ibd-limit 0 \
+          ./target/release/bcs-conformance peer-sync --jobs "$(nproc)" --bitcoind "$BITCOIND" --ibd-limit 0 \
             --corpus conformance/vectors/blocks/feature_block.node0.jsonl.gz \
             --corpus conformance/vectors/blocks/p2p_invalid_block.node0.jsonl.gz \
             --corpus conformance/vectors/blocks/p2p_segwit.node0.jsonl.gz \
@@ -96,6 +96,12 @@ jobs:
   mutation:
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    # Every mutant belongs to exactly one job, including when the inventory grows.
+    # Each job verifies the unmodified reference before testing its own copies.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Rust, the release rust-toolchain.toml names
@@ -103,4 +109,7 @@ jobs:
       - name: Build the reference and the runner
         run: cargo build --release
       - name: Mutation audit
-        run: python3 conformance/mutation/run.py --jobs "$(nproc)"
+        env:
+          INDEX: ${{ strategy.job-index }}
+          COUNT: ${{ strategy.job-total }}
+        run: python3 conformance/mutation/run.py --jobs "$(nproc)" --shard "$INDEX" "$COUNT"

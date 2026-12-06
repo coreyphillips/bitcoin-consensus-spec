@@ -51,6 +51,7 @@ pub struct Config {
     pub node_timeout: Duration,
     pub keep_temp: bool,
     pub v2transport: bool,
+    pub jobs: usize,
 }
 
 enum Load {
@@ -657,12 +658,26 @@ pub fn run(stats: &mut Stats, verbose: bool, cfg: &Config) -> Result<(), String>
         "interop chain", "height", "result", "time", "detail"
     ));
     let base = std::env::temp_dir().join(format!("bcs-interop-{}", std::process::id()));
-    for (i, chain) in chains.iter().enumerate() {
+    let outcomes = super::parallel_map(chains.len(), cfg.jobs, |i| {
+        let chain = &chains[i];
         let root = base.join(format!("{i:03}-{}", chain.name));
         let _ = std::fs::remove_dir_all(&root);
-        let loc = format!("chain {}", chain.name);
         eprintln!("interop: {} ({} of {})", chain.name, i + 1, chains.len());
-        let outcome = run_chain(cfg, chain, &root, &mut stats.details);
+        let mut chain_details = Vec::new();
+        let outcome = run_chain(cfg, chain, &root, &mut chain_details);
+        let cleanup = match &outcome {
+            Ok(ChainOutcome::Excluded(_)) => true,
+            Ok(ChainOutcome::Done { problems, .. }) => problems.is_empty() && !cfg.keep_temp,
+            Err(_) => false,
+        };
+        if cleanup {
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        (outcome, chain_details, root)
+    });
+    for (chain, (outcome, chain_details, root)) in chains.iter().zip(outcomes) {
+        let loc = format!("chain {}", chain.name);
+        stats.details.extend(chain_details);
         match outcome {
             Ok(ChainOutcome::Excluded(rule)) => {
                 stats.rule(rule, 1);
@@ -678,7 +693,6 @@ pub fn run(stats: &mut Stats, verbose: bool, cfg: &Config) -> Result<(), String>
                         String::new()
                     }
                 ));
-                let _ = std::fs::remove_dir_all(&root);
             }
             Ok(ChainOutcome::Done {
                 problems,
@@ -692,9 +706,6 @@ pub fn run(stats: &mut Stats, verbose: bool, cfg: &Config) -> Result<(), String>
                     if !reported {
                         stats.l2_mismatches += 1;
                     }
-                }
-                if !cfg.keep_temp {
-                    let _ = std::fs::remove_dir_all(&root);
                 }
             }
             Ok(ChainOutcome::Done { problems, .. }) => {

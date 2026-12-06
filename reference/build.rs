@@ -30,7 +30,7 @@ fn main() {
         .expect("spec directory")
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.extension().map_or(false, |x| x == "md"))
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
         .collect();
     chapters.sort();
 
@@ -163,7 +163,7 @@ fn module_name(stem: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
         .collect();
-    if cleaned.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+    if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         format!("ch{cleaned}")
     } else {
         format!("appendix_{cleaned}")

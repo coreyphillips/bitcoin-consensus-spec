@@ -965,7 +965,7 @@
   "file": "07-script-verification.md",
   "item": 36,
   "old": "        if stack.len() >= 2 {\n            let last = &stack[stack.len() - 1];",
-  "new": "        if stack.len() >= 1 {\n            let last = &stack[stack.len() - 1];",
+  "new": "        if stack.len() == 1 && stack[0].first() == Some(&ANNEX_TAG) {\n            return Err(ScriptError::WitnessProgramWitnessEmpty);\n        }\n        if stack.len() >= 2 {\n            let last = &stack[stack.len() - 1];",
   "expect": "caught"
  },
  {

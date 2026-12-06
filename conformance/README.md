@@ -114,6 +114,8 @@ every suite marked `default` by `bcs-conformance suites`: the vector suites, `cu
 `headers-live`, `interop` and `peer-sync` need extra arguments and run only when named. Options: `--vectors DIR`
 (default `conformance/vectors`), `--derived DIR` (default `<vectors>/derived`), `--timeout SECS` per
 response (default 120; a harness that dies or stalls is restarted, at most 5 times),
+`--jobs N` / `-j N` (default 1; parallel workers for the script suites, `corpus`, `interop` and
+`peer-sync`),
 `--fail-on-level2`, `--fail-on-tips` (corpus level 1, below), `--json FILE` (the table's counts and
 each corpus file's, as JSON).
 

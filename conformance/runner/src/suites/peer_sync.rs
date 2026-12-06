@@ -115,6 +115,7 @@ pub struct Config {
     pub keep_temp: bool,
     /// Cases per scenario that the ibd mode runs (each starts a fresh node); `None` runs all.
     pub ibd_limit: Option<usize>,
+    pub jobs: usize,
 }
 
 /// A block as served: its hash (raw order) and its bytes.
@@ -1680,6 +1681,224 @@ fn sample(n: usize, limit: Option<usize>) -> Vec<usize> {
     }
 }
 
+/// Runs the independent fresh-node ibd checks, sharding across up to `jobs` worker threads.
+fn run_ibd_parallel(
+    scope: &Scope,
+    picked: &[usize],
+    jobs: usize,
+    stats: &mut Stats,
+    transports: &mut BTreeSet<&'static str>,
+) -> ModeResult {
+    let workers = jobs.min(picked.len()).max(1);
+    if workers <= 1 {
+        let ibd_checks: Vec<Option<usize>> = picked.iter().map(|&c| Some(c)).collect();
+        return run_checks(scope, "ibd", &ibd_checks, true, stats, transports);
+    }
+    // Use the same fresh-node checks as a serial run, including the error limit.
+    // Disjoint subdirectories keep node numbers local to each worker.
+    let checks: Vec<_> = picked.iter().copied().map(Some).collect();
+    let chunks: Vec<_> = checks.chunks(checks.len().div_ceil(workers)).collect();
+    let results = super::parallel_map(chunks.len(), workers, |i| {
+        let root = scope.root.join(format!("worker-{}", i + 1));
+        let worker = Scope {
+            root: &root,
+            ..*scope
+        };
+        let mut wstats = Stats::default();
+        let mut wtransports = BTreeSet::new();
+        let r = run_checks(
+            &worker,
+            "ibd",
+            chunks[i],
+            true,
+            &mut wstats,
+            &mut wtransports,
+        );
+        (wstats, r, wtransports)
+    });
+    let mut total = ModeResult::default();
+    for (wstats, r, wtransports) in results {
+        stats.merge(wstats);
+        transports.extend(wtransports);
+        total.cases += r.cases;
+        total.passed += r.passed;
+        total.failed += r.failed;
+        total.not_run += r.not_run;
+        total.nodes += r.nodes;
+        total.delivered += r.delivered;
+    }
+    total
+}
+
+fn run_scenario(
+    cfg: &Config,
+    base: &Path,
+    i: usize,
+    total: usize,
+    file: &Path,
+    verbose: bool,
+    ibd_jobs: usize,
+) -> (Stats, ModeResult, ModeResult) {
+    let mut stats = Stats::default();
+    let started = Instant::now();
+    let name = corpus::file_name(file);
+    let root = base.join(format!("{i:03}-{name}"));
+    let _ = std::fs::remove_dir_all(&root);
+    eprintln!("peer-sync: {name} ({} of {total})", i + 1);
+    let line = |height: &str, cases: &str, follow: &str, ibd: &str, nodes: &str, detail: &str| {
+        format!(
+            "{:<34} {:>6} {:>6} {:>13} {:>13} {:>5} {:>7.1}s  {}",
+            shorten(&name, 34),
+            height,
+            cases,
+            follow,
+            ibd,
+            nodes,
+            started.elapsed().as_secs_f64(),
+            detail
+        )
+    };
+    let loaded = match load(file) {
+        Ok(l) => l,
+        Err(e) => {
+            // A file that cannot be loaded is a corpus defect, not the node's: no
+            // `--known-failures` entry waives it.
+            stats.cases += 1;
+            stats.failed += 1;
+            if verbose {
+                println!("FAIL     [{SUITE}] {name} setup: {e}");
+            }
+            stats
+                .details
+                .push(line("-", "-", "-", "-", "-", &format!("ERROR {e}")));
+            return (stats, ModeResult::default(), ModeResult::default());
+        }
+    };
+    if loaded.options.as_object().is_some_and(|o| !o.is_empty()) && !cfg.node.contains("{options}")
+    {
+        stats.rule(interop::RULE_NEEDS_OPTIONS, 1);
+        stats.details.push(line(
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            &format!("excluded: options {}", loaded.options),
+        ));
+        return (stats, ModeResult::default(), ModeResult::default());
+    }
+    if loaded.max_time > p2p::unix_now() + 7200 {
+        stats.rule(interop::RULE_FUTURE_BLOCKS, 1);
+        stats.details.push(line(
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "excluded: blocks dated in the future",
+        ));
+        return (stats, ModeResult::default(), ModeResult::default());
+    }
+    let height = (loaded.chain.len() - 1).to_string();
+    let sc = match classify(cfg, &name, loaded, &root.join("classify")) {
+        Ok(sc) => sc,
+        Err(e) => {
+            stats.fail(SUITE, verbose, &format!("{name} setup"), &e);
+            stats.details.push(line(
+                &height,
+                "-",
+                "-",
+                "-",
+                "-",
+                &format!("ERROR {e} (files kept in {})", root.display()),
+            ));
+            return (stats, ModeResult::default(), ModeResult::default());
+        }
+    };
+    if verbose {
+        let mut reasons: BTreeMap<&str, u64> = BTreeMap::new();
+        for c in &sc.cases {
+            *reasons.entry(c.reason.as_str()).or_default() += 1;
+        }
+        println!(
+            "CASES    [{SUITE}] {name}: {} blocks Core rejects ({}), {} valid siblings left out, {} not classified, {} damaged copies of chain blocks ({} other copies left out)",
+            sc.cases.len(),
+            reasons.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "),
+            sc.valid_siblings,
+            sc.unclassified.len(),
+            sc.damaged.values().map(Vec::len).sum::<usize>(),
+            sc.damaged_left_out
+        );
+        for u in &sc.unclassified {
+            println!("         not classified: {u}");
+        }
+    }
+    let mut transports = BTreeSet::new();
+    let follow_checks: Vec<Option<usize>> = (0..sc.cases.len()).map(Some).chain([None]).collect();
+    let scope = Scope {
+        cfg,
+        sc: &sc,
+        root: &root,
+        verbose,
+    };
+    let follow = run_checks(
+        &scope,
+        "follow",
+        &follow_checks,
+        false,
+        &mut stats,
+        &mut transports,
+    );
+    let picked = sample(sc.cases.len(), cfg.ibd_limit);
+    let ibd = run_ibd_parallel(&scope, &picked, ibd_jobs, &mut stats, &mut transports);
+    let left_out = (sc.cases.len() - picked.len()) as u64;
+    if left_out > 0 {
+        stats.rule(RULE_IBD_LIMIT, left_out);
+    }
+    let mut detail = format!(
+        "blocks delivered: follow {}, ibd {}; transport {}, {} valid siblings left out",
+        follow.delivered,
+        ibd.delivered,
+        if transports.is_empty() {
+            "none".to_string()
+        } else {
+            transports.iter().copied().collect::<Vec<_>>().join("+")
+        },
+        sc.valid_siblings
+    );
+    let damaged: usize = sc.damaged.values().map(Vec::len).sum();
+    if damaged > 0 {
+        detail.push_str(&format!(", {damaged} damaged copies sent first"));
+    }
+    if left_out > 0 {
+        detail.push_str(&format!(
+            ", ibd sample {} of {}",
+            picked.len(),
+            sc.cases.len()
+        ));
+    }
+    if !sc.unclassified.is_empty() {
+        detail.push_str(&format!(", {} not classified", sc.unclassified.len()));
+    }
+    if follow.utxo_unreported {
+        detail.push_str(", UTXO hash not reported (level 2)");
+    }
+    if follow.failed + ibd.failed + follow.not_run + ibd.not_run > 0 {
+        detail.push_str(&format!(" (files kept in {})", root.display()));
+    } else if !cfg.keep_temp {
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    stats.details.push(line(
+        &height,
+        &sc.cases.len().to_string(),
+        &follow.text(),
+        &ibd.text(),
+        &(follow.nodes + ibd.nodes).to_string(),
+        &detail,
+    ));
+    (stats, follow, ibd)
+}
+
 pub fn run(stats: &mut Stats, verbose: bool, cfg: &Config) -> Result<(), String> {
     if !cfg.bitcoind.is_file() {
         return Err(format!(
@@ -1704,168 +1923,14 @@ pub fn run(stats: &mut Stats, verbose: bool, cfg: &Config) -> Result<(), String>
         "peer-sync scenario", "height", "cases", "follow", "ibd", "nodes", "time", "detail"
     ));
     let base = std::env::temp_dir().join(format!("bcs-peer-sync-{}", std::process::id()));
+    let scenario_workers = cfg.jobs.min(files.len()).max(1);
+    let ibd_jobs = (cfg.jobs / scenario_workers).max(1);
+    let results = super::parallel_map(files.len(), scenario_workers, |i| {
+        run_scenario(cfg, &base, i, files.len(), &files[i], verbose, ibd_jobs)
+    });
     let mut totals = (ModeResult::default(), ModeResult::default());
-    for (i, file) in files.iter().enumerate() {
-        let started = Instant::now();
-        let name = corpus::file_name(file);
-        let root = base.join(format!("{i:03}-{name}"));
-        let _ = std::fs::remove_dir_all(&root);
-        eprintln!("peer-sync: {name} ({} of {})", i + 1, files.len());
-        let line =
-            |height: &str, cases: &str, follow: &str, ibd: &str, nodes: &str, detail: &str| {
-                format!(
-                    "{:<34} {:>6} {:>6} {:>13} {:>13} {:>5} {:>7.1}s  {}",
-                    shorten(&name, 34),
-                    height,
-                    cases,
-                    follow,
-                    ibd,
-                    nodes,
-                    started.elapsed().as_secs_f64(),
-                    detail
-                )
-            };
-        let loaded = match load(file) {
-            Ok(l) => l,
-            Err(e) => {
-                // A file that cannot be loaded is a corpus defect, not the node's: no
-                // `--known-failures` entry waives it.
-                stats.cases += 1;
-                stats.failed += 1;
-                if verbose {
-                    println!("FAIL     [{SUITE}] {name} setup: {e}");
-                }
-                stats
-                    .details
-                    .push(line("-", "-", "-", "-", "-", &format!("ERROR {e}")));
-                continue;
-            }
-        };
-        if loaded.options.as_object().is_some_and(|o| !o.is_empty())
-            && !cfg.node.contains("{options}")
-        {
-            stats.rule(interop::RULE_NEEDS_OPTIONS, 1);
-            stats.details.push(line(
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-                &format!("excluded: options {}", loaded.options),
-            ));
-            continue;
-        }
-        if loaded.max_time > p2p::unix_now() + 7200 {
-            stats.rule(interop::RULE_FUTURE_BLOCKS, 1);
-            stats.details.push(line(
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-                "excluded: blocks dated in the future",
-            ));
-            continue;
-        }
-        let height = (loaded.chain.len() - 1).to_string();
-        let sc = match classify(cfg, &name, loaded, &root.join("classify")) {
-            Ok(sc) => sc,
-            Err(e) => {
-                stats.fail(SUITE, verbose, &format!("{name} setup"), &e);
-                stats.details.push(line(
-                    &height,
-                    "-",
-                    "-",
-                    "-",
-                    "-",
-                    &format!("ERROR {e} (files kept in {})", root.display()),
-                ));
-                continue;
-            }
-        };
-        if verbose {
-            let mut reasons: BTreeMap<&str, u64> = BTreeMap::new();
-            for c in &sc.cases {
-                *reasons.entry(c.reason.as_str()).or_default() += 1;
-            }
-            println!(
-                "CASES    [{SUITE}] {name}: {} blocks Core rejects ({}), {} valid siblings left out, {} not classified, {} damaged copies of chain blocks ({} other copies left out)",
-                sc.cases.len(),
-                reasons.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "),
-                sc.valid_siblings,
-                sc.unclassified.len(),
-                sc.damaged.values().map(Vec::len).sum::<usize>(),
-                sc.damaged_left_out
-            );
-            for u in &sc.unclassified {
-                println!("         not classified: {u}");
-            }
-        }
-        let mut transports = BTreeSet::new();
-        let follow_checks: Vec<Option<usize>> =
-            (0..sc.cases.len()).map(Some).chain([None]).collect();
-        let scope = Scope {
-            cfg,
-            sc: &sc,
-            root: &root,
-            verbose,
-        };
-        let follow = run_checks(
-            &scope,
-            "follow",
-            &follow_checks,
-            false,
-            stats,
-            &mut transports,
-        );
-        let picked = sample(sc.cases.len(), cfg.ibd_limit);
-        let ibd_checks: Vec<Option<usize>> = picked.iter().map(|&c| Some(c)).collect();
-        let ibd = run_checks(&scope, "ibd", &ibd_checks, true, stats, &mut transports);
-        let left_out = (sc.cases.len() - picked.len()) as u64;
-        if left_out > 0 {
-            stats.rule(RULE_IBD_LIMIT, left_out);
-        }
-        let mut detail = format!(
-            "blocks delivered: follow {}, ibd {}; transport {}, {} valid siblings left out",
-            follow.delivered,
-            ibd.delivered,
-            if transports.is_empty() {
-                "none".to_string()
-            } else {
-                transports.iter().copied().collect::<Vec<_>>().join("+")
-            },
-            sc.valid_siblings
-        );
-        let damaged: usize = sc.damaged.values().map(Vec::len).sum();
-        if damaged > 0 {
-            detail.push_str(&format!(", {damaged} damaged copies sent first"));
-        }
-        if left_out > 0 {
-            detail.push_str(&format!(
-                ", ibd sample {} of {}",
-                picked.len(),
-                sc.cases.len()
-            ));
-        }
-        if !sc.unclassified.is_empty() {
-            detail.push_str(&format!(", {} not classified", sc.unclassified.len()));
-        }
-        if follow.utxo_unreported {
-            detail.push_str(", UTXO hash not reported (level 2)");
-        }
-        if follow.failed + ibd.failed + follow.not_run + ibd.not_run > 0 {
-            detail.push_str(&format!(" (files kept in {})", root.display()));
-        } else if !cfg.keep_temp {
-            let _ = std::fs::remove_dir_all(&root);
-        }
-        stats.details.push(line(
-            &height,
-            &sc.cases.len().to_string(),
-            &follow.text(),
-            &ibd.text(),
-            &(follow.nodes + ibd.nodes).to_string(),
-            &detail,
-        ));
+    for (sc_stats, follow, ibd) in results {
+        stats.merge(sc_stats);
         for (t, r) in [(&mut totals.0, &follow), (&mut totals.1, &ibd)] {
             t.cases += r.cases;
             t.passed += r.passed;
@@ -2083,6 +2148,7 @@ for line in sys.stdin:
             node_timeout,
             keep_temp: false,
             ibd_limit: None,
+            jobs: 1,
         };
         Some((dir, cfg))
     }
