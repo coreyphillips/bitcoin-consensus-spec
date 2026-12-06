@@ -35,6 +35,32 @@ use crate::harness::CallError;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// Run independent work in parallel, collecting results in input order. Each worker
+/// takes the next available index so long chains do not hold up unrelated ones.
+fn parallel_map<T: Send>(len: usize, jobs: usize, run: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if jobs <= 1 || len <= 1 {
+        return (0..len).map(run).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<_> = (0..len).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(len) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= len {
+                    break;
+                }
+                let result = run(i);
+                *slots[i].lock().unwrap() = Some(result);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|s| s.into_inner().unwrap().expect("worker result"))
+        .collect()
+}
+
 /// A suite: name, description, whether a plain run includes it, whether it needs `--impl`.
 pub struct SuiteInfo {
     pub name: &'static str,
@@ -211,8 +237,6 @@ pub fn run_script_suite_parallel(
     ctx: &mut Ctx,
     paths: &Paths,
     mode: Mode,
-    harness_cmd: &str,
-    timeout: std::time::Duration,
     jobs: usize,
 ) -> Result<u32, String> {
     let items = load_items(ctx.suite, &paths.vectors)?;
@@ -246,82 +270,48 @@ pub fn run_script_suite_parallel(
         }
     };
     let workers = jobs.min(items.len()).max(1);
-    if workers <= 1 {
-        for item in &items {
-            match &derived {
-                None => run_raw_item(ctx, item, &mut |ctx, q, f| ctx.script(&q.query, f)),
-                Some(file) => run_derived_item(ctx, item, file)?,
-            }
-        }
-        return Ok(0);
-    }
     let mut extra = Vec::with_capacity(workers - 1);
     for _ in 1..workers {
-        extra.push(crate::harness::Harness::start(harness_cmd, timeout)?);
+        extra.push(ctx.harness.worker()?);
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = |worker: &mut Ctx| loop {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let item = items.get(i)?;
+        match &derived {
+            None => run_raw_item(worker, item, &mut |c, q, f| c.script(&q.query, f)),
+            Some(file) => {
+                if let Err(e) = run_derived_item(worker, item, file) {
+                    return Some((i, e));
+                }
+            }
+        }
+    };
     let suite = ctx.suite;
     let verbose = ctx.verbose;
-    let items_ref = items.as_slice();
-    let derived_ref = derived.as_ref();
-    let mut first_err: Option<String> = None;
-    let mut extra_restarts = 0u32;
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(extra.len());
         for mut h in extra {
-            let next = &next;
+            let run = &run;
             handles.push(s.spawn(move || {
-                let mut wctx = Ctx::new(&mut h, suite, verbose);
-                let mut err = None;
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= items_ref.len() {
-                        break;
-                    }
-                    let item = &items_ref[i];
-                    match derived_ref {
-                        None => run_raw_item(&mut wctx, item, &mut |c, q, f| c.script(&q.query, f)),
-                        Some(file) => {
-                            if let Err(e) = run_derived_item(&mut wctx, item, file) {
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                }
-                let restarts = h.restarts();
-                (wctx.stats, restarts, err)
+                let mut worker = Ctx::new(&mut h, suite, verbose);
+                let err = run(&mut worker);
+                (worker.stats, h.restarts(), err)
             }));
         }
-        loop {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if i >= items_ref.len() {
-                break;
-            }
-            let item = &items_ref[i];
-            match derived_ref {
-                None => run_raw_item(ctx, item, &mut |c, q, f| c.script(&q.query, f)),
-                Some(file) => {
-                    if let Err(e) = run_derived_item(ctx, item, file) {
-                        first_err = Some(e);
-                        break;
-                    }
-                }
-            }
-        }
+        let mut first_err = run(ctx);
+        let mut extra_restarts = 0;
         for handle in handles {
-            let (wstats, wrestarts, werr) = handle.join().expect("script suite worker panicked");
-            ctx.stats.merge(wstats);
-            extra_restarts += wrestarts;
-            if first_err.is_none() {
-                first_err = werr;
-            }
+            let (stats, restarts, err) = handle.join().expect("script suite worker panicked");
+            ctx.stats.merge(stats);
+            extra_restarts += restarts;
+            first_err = first_err.into_iter().chain(err).min_by_key(|(i, _)| *i);
         }
-    });
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(extra_restarts),
-    }
+        match first_err {
+            Some((_, e)) => Err(e),
+            None => Ok(extra_restarts),
+        }
+    })
 }
 
 /// Raw mode for one item: the `tx_check` expectation and every raw script expectation.
@@ -760,6 +750,9 @@ mod tests {
                 present.insert(format!("{dir}/{}", name.to_string_lossy()));
             }
         }
-        assert_eq!(listed, present, "SHA256SUMS must list exactly the vendored files");
+        assert_eq!(
+            listed, present,
+            "SHA256SUMS must list exactly the vendored files"
+        );
     }
 }

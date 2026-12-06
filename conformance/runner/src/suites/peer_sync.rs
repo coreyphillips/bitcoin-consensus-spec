@@ -1694,73 +1694,30 @@ fn run_ibd_parallel(
         let ibd_checks: Vec<Option<usize>> = picked.iter().map(|&c| Some(c)).collect();
         return run_checks(scope, "ibd", &ibd_checks, true, stats, transports);
     }
-    let slots: Vec<std::sync::Mutex<Option<(Stats, ModeResult, BTreeSet<&'static str>)>>> =
-        (0..picked.len())
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots_ref = slots.as_slice();
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let next = &next;
-            s.spawn(move || loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= picked.len() {
-                    break;
-                }
-                let c = picked[i];
-                let loc = format!("{} ibd {}", scope.sc.name, scope.sc.cases[c].block.display());
-                let dir = scope.root.join(format!("ibd-{}", i + 1));
-                let mut wstats = Stats::default();
-                let mut wtransports = BTreeSet::new();
-                let mut r = ModeResult {
-                    nodes: 1,
-                    cases: 1,
-                    ..Default::default()
-                };
-                let failed = match Session::start(scope.cfg, scope.sc, &dir, Some(c)) {
-                    Ok(mut session) => {
-                        let outcome = session.run_case(c, true);
-                        wtransports.extend(session.transports.iter().copied());
-                        let failed = match outcome {
-                            Ok(None) => {
-                                r.passed += 1;
-                                if session.delivered.contains(&scope.sc.cases[c].block.hash) {
-                                    r.delivered += 1;
-                                }
-                                wstats.pass();
-                                false
-                            }
-                            Ok(Some(mismatch)) => {
-                                wstats.fail(SUITE, scope.verbose, &loc, &mismatch);
-                                true
-                            }
-                            Err(e) => {
-                                wstats.fail(SUITE, scope.verbose, &loc, &e);
-                                true
-                            }
-                        };
-                        session.end();
-                        if !failed && !scope.cfg.keep_temp {
-                            let _ = std::fs::remove_dir_all(&dir);
-                        }
-                        failed
-                    }
-                    Err(e) => {
-                        wstats.fail(SUITE, scope.verbose, &loc, &e);
-                        true
-                    }
-                };
-                if failed {
-                    r.failed += 1;
-                }
-                *slots_ref[i].lock().unwrap() = Some((wstats, r, wtransports));
-            });
-        }
+    // Use the same fresh-node checks as a serial run, including the error limit.
+    // Disjoint subdirectories keep node numbers local to each worker.
+    let checks: Vec<_> = picked.iter().copied().map(Some).collect();
+    let chunks: Vec<_> = checks.chunks(checks.len().div_ceil(workers)).collect();
+    let results = super::parallel_map(chunks.len(), workers, |i| {
+        let root = scope.root.join(format!("worker-{}", i + 1));
+        let worker = Scope {
+            root: &root,
+            ..*scope
+        };
+        let mut wstats = Stats::default();
+        let mut wtransports = BTreeSet::new();
+        let r = run_checks(
+            &worker,
+            "ibd",
+            chunks[i],
+            true,
+            &mut wstats,
+            &mut wtransports,
+        );
+        (wstats, r, wtransports)
     });
     let mut total = ModeResult::default();
-    for slot in slots {
-        let (wstats, r, wtransports) = slot.into_inner().unwrap().expect("ibd slot populated");
+    for (wstats, r, wtransports) in results {
         stats.merge(wstats);
         transports.extend(wtransports);
         total.cases += r.cases;
@@ -1817,7 +1774,8 @@ fn run_scenario(
             return (stats, ModeResult::default(), ModeResult::default());
         }
     };
-    if loaded.options.as_object().is_some_and(|o| !o.is_empty()) && !cfg.node.contains("{options}") {
+    if loaded.options.as_object().is_some_and(|o| !o.is_empty()) && !cfg.node.contains("{options}")
+    {
         stats.rule(interop::RULE_NEEDS_OPTIONS, 1);
         stats.details.push(line(
             "-",
@@ -1913,7 +1871,11 @@ fn run_scenario(
         detail.push_str(&format!(", {damaged} damaged copies sent first"));
     }
     if left_out > 0 {
-        detail.push_str(&format!(", ibd sample {} of {}", picked.len(), sc.cases.len()));
+        detail.push_str(&format!(
+            ", ibd sample {} of {}",
+            picked.len(),
+            sc.cases.len()
+        ));
     }
     if !sc.unclassified.is_empty() {
         detail.push_str(&format!(", {} not classified", sc.unclassified.len()));
@@ -1963,46 +1925,9 @@ pub fn run(stats: &mut Stats, verbose: bool, cfg: &Config) -> Result<(), String>
     let base = std::env::temp_dir().join(format!("bcs-peer-sync-{}", std::process::id()));
     let scenario_workers = cfg.jobs.min(files.len()).max(1);
     let ibd_jobs = (cfg.jobs / scenario_workers).max(1);
-    let results: Vec<(Stats, ModeResult, ModeResult)> = if scenario_workers <= 1 {
-        files
-            .iter()
-            .enumerate()
-            .map(|(i, file)| run_scenario(cfg, &base, i, files.len(), file, verbose, ibd_jobs))
-            .collect()
-    } else {
-        let slots: Vec<std::sync::Mutex<Option<(Stats, ModeResult, ModeResult)>>> = (0..files.len())
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let files_ref = files.as_slice();
-        let slots_ref = slots.as_slice();
-        let base_ref = base.as_path();
-        std::thread::scope(|s| {
-            for _ in 0..scenario_workers {
-                let next = &next;
-                s.spawn(move || loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= files_ref.len() {
-                        break;
-                    }
-                    let res = run_scenario(
-                        cfg,
-                        base_ref,
-                        i,
-                        files_ref.len(),
-                        &files_ref[i],
-                        verbose,
-                        ibd_jobs,
-                    );
-                    *slots_ref[i].lock().unwrap() = Some(res);
-                });
-            }
-        });
-        slots
-            .into_iter()
-            .map(|m| m.into_inner().unwrap().expect("peer-sync slot populated"))
-            .collect()
-    };
+    let results = super::parallel_map(files.len(), scenario_workers, |i| {
+        run_scenario(cfg, &base, i, files.len(), &files[i], verbose, ibd_jobs)
+    });
     let mut totals = (ModeResult::default(), ModeResult::default());
     for (sc_stats, follow, ibd) in results {
         stats.merge(sc_stats);

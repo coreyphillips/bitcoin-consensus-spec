@@ -3,28 +3,45 @@
 
 use crate::process::{self, Group};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-static PORT_LOCK: Mutex<()> = Mutex::new(());
-static PORT_CALLS: AtomicU32 = AtomicU32::new(0);
+static RESERVED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+/// Keep these ports out of other workers' hands between the probe and bitcoind binding them.
+pub struct Ports(Vec<u16>);
+
+impl std::ops::Deref for Ports {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        &self.0
+    }
+}
+
+impl Drop for Ports {
+    fn drop(&mut self) {
+        let mut reserved = RESERVED.lock().unwrap();
+        for port in &self.0 {
+            reserved.remove(port);
+        }
+    }
+}
 
 /// Picks `count` distinct TCP ports in `range` that nothing listens on (127.0.0.1), starting at
-/// an offset derived from the process id and a rolling call counter so concurrent threads and
-/// runs rarely collide.
-pub fn free_ports(range: (u16, u16), count: usize, avoid: &[u16]) -> Result<Vec<u16>, String> {
-    let _guard = PORT_LOCK.lock().unwrap();
+/// an offset derived from the process id so concurrent runs rarely collide. Hold the reservation
+/// until the node has started.
+pub fn free_ports(range: (u16, u16), count: usize, avoid: &[u16]) -> Result<Ports, String> {
+    let mut reserved = RESERVED.lock().unwrap();
     let (lo, hi) = range;
-    let seed = std::process::id()
-        .wrapping_add(PORT_CALLS.fetch_add(1, Ordering::Relaxed).wrapping_mul(31));
     let mut ports = Vec::new();
-    for port in port_order(range, seed) {
-        if avoid.contains(&port) || ports.contains(&port) {
+    for port in port_order(range, std::process::id()) {
+        if avoid.contains(&port) || reserved.contains(&port) {
             continue;
         }
         if TcpListener::bind(("127.0.0.1", port)).is_ok()
@@ -32,7 +49,8 @@ pub fn free_ports(range: (u16, u16), count: usize, avoid: &[u16]) -> Result<Vec<
         {
             ports.push(port);
             if ports.len() == count {
-                return Ok(ports);
+                reserved.extend(ports.iter().copied());
+                return Ok(Ports(ports));
             }
         }
     }
@@ -299,11 +317,20 @@ impl Bitcoind {
             self.auth,
             body.len()
         );
-        let mut last_err = String::new();
-        for attempt in 0..2 {
-            let cached = self.conn.lock().unwrap().take();
-            let reused = cached.is_some();
-            let mut reader = match cached {
+        let mut cached = self.conn.lock().unwrap().take();
+        loop {
+            // Core may have executed the request before the connection broke. Retry only
+            // reads on a reused connection, so a lost reply never mines a second batch.
+            let retry = cached.is_some()
+                && matches!(
+                    method,
+                    "getblockchaininfo"
+                        | "getblocktemplate"
+                        | "getbestblockhash"
+                        | "getblockcount"
+                        | "gettxoutsetinfo"
+                );
+            let mut reader = match cached.take() {
                 Some(r) => r,
                 None => {
                     let stream = TcpStream::connect(("127.0.0.1", self.rpc_port))
@@ -314,27 +341,14 @@ impl Bitcoind {
                     BufReader::new(stream)
                 }
             };
-            let send_res = reader
+            let response = reader
                 .get_mut()
                 .write_all(request.as_bytes())
-                .and_then(|()| reader.get_mut().flush())
-                .map_err(|e| format!("{method}: {e}"));
-            if let Err(e) = send_res {
-                last_err = e;
-                if attempt == 0 && reused {
-                    continue;
-                }
-                return Err(last_err);
-            }
-            let (status, payload, keep_alive) = match read_http_response(&mut reader, method) {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = e;
-                    if attempt == 0 && reused {
-                        continue;
-                    }
-                    return Err(last_err);
-                }
+                .map_err(|e| format!("{method}: {e}"))
+                .and_then(|()| read_http_response(&mut reader, method));
+            let (status, payload, keep_alive) = match response {
+                Err(_) if retry => continue,
+                other => other?,
             };
             if keep_alive {
                 *self.conn.lock().unwrap() = Some(reader);
@@ -356,21 +370,23 @@ impl Bitcoind {
             }
             return Ok(v["result"].clone());
         }
-        Err(last_err)
     }
 
     /// Stops the node: RPC `stop`, then [`process::end`] if it still runs 60 seconds later.
     pub fn stop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // The RPC connection may have gone idle while the peer synchronized.
+        self.conn.get_mut().unwrap().take();
         let _ = self.rpc("stop", json!([]));
-        let _ = self.conn.lock().unwrap().take();
-        if let Some(mut child) = self.child.take() {
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            // Also when it exited: this is what unregisters the group.
-            process::end(&mut child);
+        self.conn.get_mut().unwrap().take();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
         }
+        // Also when it exited: this is what unregisters the group.
+        process::end(&mut child);
     }
 }
 
@@ -385,15 +401,25 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Writes the regtest RPC cookie and answers every JSON-RPC call with `null`, exiting on `stop`.
+    /// Counts requests on each connection and simulates a lost reply to two RPCs.
     const FAKE_BITCOIND: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 args = dict(a[1:].split("=", 1) for a in sys.argv[1:] if "=" in a)
 class Rpc(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    calls = 0
     def do_POST(self):
         method = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["method"]
-        body = json.dumps({"result": None, "error": None, "id": 1}).encode()
+        self.calls += 1
+        if method == "generatetodescriptor":
+            self.server.generated += 1
+        if method in ("getblockcount", "generatetodescriptor") and method not in self.server.lost:
+            self.server.lost.add(method)
+            self.close_connection = True
+            return
+        result = [self.calls, self.server.generated]
+        body = json.dumps({"result": result, "error": None, "id": 1}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -403,11 +429,28 @@ class Rpc(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 server = HTTPServer(("127.0.0.1", int(args["rpcport"])), Rpc)
+server.lost = set()
+server.generated = 0
 os.makedirs(os.path.join(args["datadir"], "regtest"), exist_ok=True)
 with open(os.path.join(args["datadir"], "regtest", ".cookie"), "w") as f:
     f.write("__cookie__:test")
 server.serve_forever()
 "#;
+
+    #[test]
+    fn reserved_ports_are_unavailable_until_dropped() {
+        let reservation = free_ports((31200, 31300), 1, &[]).unwrap();
+        let port = reservation[0];
+        let range = (port, port);
+        assert!(
+            std::thread::spawn(move || free_ports(range, 1, &[]).is_err())
+                .join()
+                .unwrap()
+        );
+        drop(reservation);
+        // Another process can bind the port as soon as it becomes available.
+        assert!(!RESERVED.lock().unwrap().contains(&port));
+    }
 
     /// The walk visits every port of the range exactly once, also when the range's size is a
     /// multiple of 7 (32200-32206 used to yield one port only).
@@ -446,10 +489,7 @@ server.serve_forever()
         dir
     }
 
-    /// bitcoind runs in a process group of its own that is registered while it runs, so a signal
-    /// to the runner ends it, and that is unregistered once it stopped.
-    #[test]
-    fn bitcoind_runs_in_a_registered_group() {
+    fn with_fake_node(name: &str, check: impl FnOnce(&mut Bitcoind)) {
         if !Command::new("python3")
             .args(["-c", ""])
             .status()
@@ -458,7 +498,7 @@ server.serve_forever()
             eprintln!("skipped: no python3");
             return;
         }
-        let dir = fake("registered", FAKE_BITCOIND);
+        let dir = fake(name, FAKE_BITCOIND);
         let ports = free_ports((29000, 29999), 2, &[]).unwrap();
         let mut node = Bitcoind::start(
             &dir.join("bitcoind"),
@@ -469,15 +509,48 @@ server.serve_forever()
             &[],
         )
         .unwrap();
-        let pid = node.child.as_ref().unwrap().id() as i32;
-        // SAFETY: getpgid only reads the process's group.
-        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
-        assert!(process::registered(pid));
-        node.stop();
-        assert!(!process::registered(pid));
-        // SAFETY: signal 0 only checks that the process exists.
-        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "bitcoind left");
+        check(&mut node);
+        drop(node);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bitcoind runs in a process group of its own that is registered while it runs, so a signal
+    /// to the runner ends it, and that is unregistered once it stopped.
+    #[test]
+    fn bitcoind_runs_in_a_registered_group() {
+        with_fake_node("registered", |node| {
+            let pid = node.child.as_ref().unwrap().id() as i32;
+            // SAFETY: getpgid only reads the process's group.
+            assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+            assert!(process::registered(pid));
+            node.stop();
+            assert!(!process::registered(pid));
+            // SAFETY: signal 0 only checks that the process exists.
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "bitcoind left");
+        });
+    }
+
+    #[test]
+    fn rpc_reuses_connections_and_retries_only_reads_after_a_lost_reply() {
+        with_fake_node("keepalive", |node| {
+            // Startup already made one request on this connection.
+            assert_eq!(
+                node.rpc("getbestblockhash", json!([])).unwrap(),
+                json!([2, 0])
+            );
+            assert_eq!(node.rpc("getblockcount", json!([])).unwrap(), json!([1, 0]));
+            assert_eq!(
+                node.rpc("getbestblockhash", json!([])).unwrap(),
+                json!([2, 0])
+            );
+            assert!(node
+                .rpc("generatetodescriptor", json!([1, "raw(51)"]))
+                .is_err());
+            assert_eq!(
+                node.rpc("getbestblockhash", json!([])).unwrap(),
+                json!([1, 1])
+            );
+        });
     }
 
     /// A bitcoind that exits at startup is reported with its standard error and leaves no group

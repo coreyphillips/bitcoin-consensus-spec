@@ -202,6 +202,22 @@ impl Harness {
         Ok(h)
     }
 
+    /// A parallel worker must check the same operations as the original harness.
+    pub fn worker(&self) -> Result<Harness, String> {
+        let worker = Harness::start(&self.command, self.timeout)?;
+        let a = &self.info;
+        let b = &worker.info;
+        if a.name != b.name
+            || a.version != b.version
+            || a.spec_version != b.spec_version
+            || a.ops.iter().any(|op| !worker.supports(op))
+            || b.ops.iter().any(|op| !self.supports(op))
+        {
+            return Err("parallel harness returned different identity or operations".into());
+        }
+        Ok(worker)
+    }
+
     fn fetch_info(&mut self) -> Result<Info, CallError> {
         let r = self.call_once("info", "")?;
         let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();

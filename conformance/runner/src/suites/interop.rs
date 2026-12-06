@@ -658,48 +658,23 @@ pub fn run(stats: &mut Stats, verbose: bool, cfg: &Config) -> Result<(), String>
         "interop chain", "height", "result", "time", "detail"
     ));
     let base = std::env::temp_dir().join(format!("bcs-interop-{}", std::process::id()));
-    let workers = cfg.jobs.min(chains.len()).max(1);
-    let run_one = |i: usize, chain: &Chain| -> (Result<ChainOutcome, String>, Vec<String>, PathBuf) {
+    let outcomes = super::parallel_map(chains.len(), cfg.jobs, |i| {
+        let chain = &chains[i];
         let root = base.join(format!("{i:03}-{}", chain.name));
         let _ = std::fs::remove_dir_all(&root);
         eprintln!("interop: {} ({} of {})", chain.name, i + 1, chains.len());
         let mut chain_details = Vec::new();
         let outcome = run_chain(cfg, chain, &root, &mut chain_details);
+        let cleanup = match &outcome {
+            Ok(ChainOutcome::Excluded(_)) => true,
+            Ok(ChainOutcome::Done { problems, .. }) => problems.is_empty() && !cfg.keep_temp,
+            Err(_) => false,
+        };
+        if cleanup {
+            let _ = std::fs::remove_dir_all(&root);
+        }
         (outcome, chain_details, root)
-    };
-    let outcomes: Vec<(Result<ChainOutcome, String>, Vec<String>, PathBuf)> = if workers <= 1 {
-        chains
-            .iter()
-            .enumerate()
-            .map(|(i, chain)| run_one(i, chain))
-            .collect()
-    } else {
-        let slots: Vec<std::sync::Mutex<Option<(Result<ChainOutcome, String>, Vec<String>, PathBuf)>>> =
-            (0..chains.len())
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let chains_ref = chains.as_slice();
-        let slots_ref = slots.as_slice();
-        let run_one_ref = &run_one;
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                let next = &next;
-                s.spawn(move || loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= chains_ref.len() {
-                        break;
-                    }
-                    let res = run_one_ref(i, &chains_ref[i]);
-                    *slots_ref[i].lock().unwrap() = Some(res);
-                });
-            }
-        });
-        slots
-            .into_iter()
-            .map(|m| m.into_inner().unwrap().expect("interop slot populated"))
-            .collect()
-    };
+    });
     for (chain, (outcome, chain_details, root)) in chains.iter().zip(outcomes) {
         let loc = format!("chain {}", chain.name);
         stats.details.extend(chain_details);
@@ -718,7 +693,6 @@ pub fn run(stats: &mut Stats, verbose: bool, cfg: &Config) -> Result<(), String>
                         String::new()
                     }
                 ));
-                let _ = std::fs::remove_dir_all(&root);
             }
             Ok(ChainOutcome::Done {
                 problems,
@@ -732,9 +706,6 @@ pub fn run(stats: &mut Stats, verbose: bool, cfg: &Config) -> Result<(), String>
                     if !reported {
                         stats.l2_mismatches += 1;
                     }
-                }
-                if !cfg.keep_temp {
-                    let _ = std::fs::remove_dir_all(&root);
                 }
             }
             Ok(ChainOutcome::Done { problems, .. }) => {

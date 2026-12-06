@@ -549,8 +549,6 @@ fn cmd_run(opts: &Options) -> ExitCode {
                 &corpus_suite_paths(opts, &paths),
                 opts.restart_shortcut,
                 opts.fail_on_tips,
-                opts.harness.as_deref().unwrap_or(""),
-                opts.timeout,
                 opts.jobs,
             )
             .map(|r| extra_restarts += r),
@@ -563,15 +561,8 @@ fn cmd_run(opts: &Options) -> ExitCode {
                 };
                 suites::headers_live::run(&mut ctx, &cfg)
             }
-            _ => suites::run_script_suite_parallel(
-                &mut ctx,
-                &paths,
-                mode,
-                opts.harness.as_deref().unwrap_or(""),
-                opts.timeout,
-                opts.jobs,
-            )
-            .map(|r| extra_restarts += r),
+            _ => suites::run_script_suite_parallel(&mut ctx, &paths, mode, opts.jobs)
+                .map(|r| extra_restarts += r),
         };
         let mut stats = ctx.stats;
         if let Err(e) = outcome {
@@ -955,6 +946,21 @@ mod tests {
     use crate::check::Stats;
     use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn jobs_defaults_to_one_and_accepts_only_positive_counts() {
+        assert_eq!(super::parse_args(&[]).unwrap().jobs, 1);
+        for flag in ["--jobs", "-j"] {
+            assert_eq!(
+                super::parse_args(&[flag.into(), "3".into()]).unwrap().jobs,
+                3
+            );
+            assert!(super::parse_args(&[flag.into()]).is_err());
+            for bad in ["0", "-1", "1.5", "all"] {
+                assert!(super::parse_args(&[flag.into(), bad.into()]).is_err());
+            }
+        }
+    }
 
     #[test]
     fn the_json_summary_has_the_table_and_the_suites_own_fields() {

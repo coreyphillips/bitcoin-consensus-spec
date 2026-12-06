@@ -566,10 +566,9 @@ pub fn replay_file(
             // would: an entry waiving the file's errors must not pass the checks the stop leaves
             // unchecked. Each takes the entry that would waive it had it been replayed.
             // Every chain event left is still built, though not sent, so that a defect past the
-            // stop, such as a missing sidecar, fails the file whatever the list waives. A restart
-            // before any reset is not looked for: whether it is one depends on the options the
-            // replay never reached.
+            // stop, such as a missing sidecar, fails the file whatever the list waives.
             let reached = r.checks;
+            let mut saw_reset = network.is_some();
             for (i, ev) in events.iter().enumerate().skip(idx) {
                 match ev["type"].as_str().unwrap_or("") {
                     "check" => skip_check(ctx, &mut r, i, ev, fail_on_tips, &mut printed),
@@ -578,7 +577,12 @@ pub fn replay_file(
                             r.push_defect(format!("event {i} {kind}: {e}"));
                         }
                     }
-                    "reset" | "restart" => {}
+                    "reset" => saw_reset = true,
+                    "restart" => {
+                        if !saw_reset {
+                            r.push_defect(format!("event {i}: restart before any reset"));
+                        }
+                    }
                     "meta" => r.push_defect(format!("event {i}: a second meta event")),
                     other => r.push_defect(format!("event {i}: unknown event type {other:?}")),
                 }
@@ -624,6 +628,10 @@ pub fn replay_file(
             }
             "restart" => {
                 r.restarts += 1;
+                let Some(net) = &network else {
+                    r.push_defect(format!("event {idx}: restart before any reset"));
+                    continue;
+                };
                 let new_options = ev.get("options").cloned().unwrap_or_else(|| json!({}));
                 if restart_shortcut && new_options == options {
                     r.restarts_skipped += 1;
@@ -634,13 +642,9 @@ pub fn replay_file(
                     }
                     continue;
                 }
-                let Some(net) = network.clone() else {
-                    r.push_defect(format!("event {idx}: restart before any reset"));
-                    continue;
-                };
                 options = new_options;
                 let mut f = Map::new();
-                f.insert("network".into(), net);
+                f.insert("network".into(), net.clone());
                 f.insert("options".into(), options.clone());
                 if let Err(e) = call(ctx, "chain_reset", &body(f)) {
                     r.errors
@@ -907,16 +911,7 @@ pub fn run(
     restart_shortcut: bool,
     fail_on_tips: bool,
 ) -> Result<(), String> {
-    run_parallel(
-        ctx,
-        paths,
-        restart_shortcut,
-        fail_on_tips,
-        "",
-        std::time::Duration::ZERO,
-        1,
-    )
-    .map(|_| ())
+    run_parallel(ctx, paths, restart_shortcut, fail_on_tips, 1).map(|_| ())
 }
 
 /// Runs the suite over every corpus file, sharding files across up to `jobs` harness processes.
@@ -926,8 +921,6 @@ pub fn run_parallel(
     paths: &[PathBuf],
     restart_shortcut: bool,
     fail_on_tips: bool,
-    harness_cmd: &str,
-    timeout: std::time::Duration,
     jobs: usize,
 ) -> Result<u32, String> {
     let files = corpus_files(paths)?;
@@ -960,10 +953,11 @@ pub fn run_parallel(
     } else {
         let mut extra = Vec::with_capacity(workers - 1);
         for _ in 1..workers {
-            extra.push(crate::harness::Harness::start(harness_cmd, timeout)?);
+            extra.push(ctx.harness.worker()?);
         }
-        let slots: Vec<std::sync::Mutex<Option<FileResult>>> =
-            (0..files.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let slots: Vec<std::sync::Mutex<Option<FileResult>>> = (0..files.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let verbose = ctx.verbose;
         let files_ref = files.as_slice();
@@ -979,7 +973,8 @@ pub fn run_parallel(
                         if i >= files_ref.len() {
                             break;
                         }
-                        let fr = replay_file(&mut wctx, &files_ref[i], restart_shortcut, fail_on_tips);
+                        let fr =
+                            replay_file(&mut wctx, &files_ref[i], restart_shortcut, fail_on_tips);
                         *slots_ref[i].lock().unwrap() = Some(fr);
                     }
                     h.restarts()
@@ -1266,8 +1261,18 @@ done"#;
         let stub = dir.join(format!("{name}.sh"));
         std::fs::write(&stub, script).unwrap();
         let path = dir.join(format!("{name}.jsonl.gz"));
+        write_events(&path, events);
+        let mut harness =
+            Harness::start(&format!("sh '{}'", stub.display()), Duration::from_secs(10)).unwrap();
+        let mut ctx = Ctx::new(&mut harness, "corpus", false);
+        let r = f(&mut ctx, &path);
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    fn write_events(path: &Path, events: &[Value]) {
         let mut gz = flate2::write::GzEncoder::new(
-            std::fs::File::create(&path).unwrap(),
+            std::fs::File::create(path).unwrap(),
             flate2::Compression::fast(),
         );
         writeln!(
@@ -1280,12 +1285,78 @@ done"#;
             writeln!(gz, "{ev}").unwrap();
         }
         gz.finish().unwrap();
-        let mut harness =
-            Harness::start(&format!("sh '{}'", stub.display()), Duration::from_secs(10)).unwrap();
-        let mut ctx = Ctx::new(&mut harness, "corpus", false);
-        let r = f(&mut ctx, &path);
-        let _ = std::fs::remove_dir_all(&dir);
-        r
+    }
+
+    #[test]
+    fn restart_shortcut_still_requires_a_reset() {
+        let events = [
+            json!({"type": "restart", "options": {}}),
+            json!({"type": "reset", "network": "regtest"}),
+            json!({"type": "restart", "options": {}}),
+        ];
+        with_file("early-restart", &events, |ctx, path| {
+            let r = replay_file(ctx, path, true, false);
+            assert_eq!(r.errors, ["event 0: restart before any reset"]);
+            assert_eq!((r.restarts, r.restarts_skipped), (2, 1));
+            assert!(!waived(&r, "corpus early-restart errors from event 0"));
+        });
+    }
+
+    #[test]
+    fn restart_before_reset_is_a_defect_even_after_a_stop() {
+        let mut events =
+            vec![json!({"type": "invalidate", "hash": "ab", "now": 7}); MAX_ERRORS + 1];
+        let stopped = events.len();
+        events.extend([
+            json!({"type": "restart", "options": {}}),
+            json!({"type": "reset", "network": "regtest"}),
+            json!({"type": "restart", "options": {}}),
+        ]);
+        let r = replay("stopped-restart", &events);
+        assert_eq!(r.stopped_at, Some(stopped));
+        assert_eq!(r.defect, Some(stopped));
+        assert_eq!(
+            r.errors[stopped],
+            format!("event {stopped}: restart before any reset")
+        );
+        assert_eq!(r.errors.len(), stopped + 2);
+        assert!(!waived(&r, "corpus stopped-restart errors from event 0"));
+    }
+
+    #[test]
+    fn parallel_replay_keeps_file_order_and_counts() {
+        let events = [
+            json!({"type": "reset", "network": "regtest"}),
+            json!({"type": "check", "n": 1, "tip": "t", "height": 0}),
+            json!({"type": "check", "n": 2, "tip": "t", "height": 1}),
+        ];
+        with_file("parallel-z", &events, |ctx, path| {
+            let second = path.with_file_name("parallel-a.jsonl.gz");
+            write_events(&second, &events[..2]);
+            let paths = [path.to_path_buf(), second];
+            let mut replay = |jobs| {
+                let restarts = run_parallel(ctx, &paths, true, true, jobs).unwrap();
+                assert_eq!(restarts, 0);
+                let stats = std::mem::take(&mut ctx.stats);
+                assert_eq!(
+                    (stats.cases, stats.passed, stats.failed, stats.known),
+                    (3, 2, 1, 0)
+                );
+                assert!(stats.details[1].starts_with("parallel-z "));
+                assert!(stats.details[2].starts_with("parallel-a "));
+                stats.summary
+            };
+            let serial = replay(1);
+            assert_eq!(replay(2), serial);
+            let files = serial["files"].as_array().unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0]["name"], "parallel-z");
+            assert_eq!(files[0]["checks"], 2);
+            assert_eq!(files[0]["normative_failed"], 1);
+            assert_eq!(files[1]["name"], "parallel-a");
+            assert_eq!(files[1]["checks"], 1);
+            assert_eq!(files[1]["normative_failed"], 0);
+        });
     }
 
     #[test]
