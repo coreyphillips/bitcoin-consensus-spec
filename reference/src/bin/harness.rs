@@ -179,7 +179,7 @@ fn get_connect_chain(req: &Fields, block: &Block) -> Result<(BlockEntry, BlockTr
         let mtp = i64::try_from(get_int(item, "median_time_past")?).map_err(|_| BadRequest("median_time_past out of range".into()))?;
         ancestors.push((h, get_hash(item, "hash")?, mtp));
     }
-    ancestors.sort_by(|a, b| b.0.cmp(&a.0));
+    ancestors.sort_by_key(|a| std::cmp::Reverse(a.0));
     if ancestors.first().map(|a| (a.0, a.1)) != Some((height - 1, block.header.prev_block)) {
         return Err(BadRequest("ancestors must include the parent, at height - 1 with the hash the header names".into()));
     }
@@ -316,8 +316,10 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
             if index >= tx.inputs.len() || spent.len() != tx.inputs.len() || !(0..=255).contains(&hash_type) {
                 return Err(BadRequest("bad index, spent_outputs or hash_type".into()));
             }
-            let mut execdata = ExecData::default();
-            execdata.codeseparator_pos = 0xffff_ffff;
+            let mut execdata = ExecData {
+                codeseparator_pos: 0xffff_ffff,
+                ..ExecData::default()
+            };
             if let Some(annex) = opt_hex(req, "annex")? {
                 let mut serialized = Vec::new();
                 write_var_bytes(&mut serialized, &annex);
@@ -518,10 +520,10 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                                     failure.reason,
                                 )
                             } else {
-                                let had_data = state.tree.get(&block.hash()).map_or(false, |e| e.block.is_some());
+                                let had_data = state.tree.get(&block.hash()).is_some_and(|e| e.block.is_some());
                                 let hash = block.hash();
                                 match state.process_block(block, now, requested) {
-                                    BlockOutcome::Accepted if !had_data && state.tree.get(&hash).map_or(false, |e| e.block.is_none()) => {
+                                    BlockOutcome::Accepted if !had_data && state.tree.get(&hash).is_some_and(|e| e.block.is_none()) => {
                                         ("accepted", "unrequested-header-only".to_string())
                                     }
                                     BlockOutcome::Accepted => ("accepted", String::new()),
