@@ -19,8 +19,13 @@ const LEVEL2: [&str; 2] = ["script_error", "reason"];
 fn level1_fields(op: &str) -> Option<&'static [&'static str]> {
     Some(match op {
         "info" => &["name", "version", "spec_version", "ops", "extensions"],
-        "script_verify" | "tx_check" | "taproot_commitment_verify" | "schnorr_verify"
-        | "pow_check" | "signet_check" | "block_connect" => &["valid"],
+        "script_verify"
+        | "tx_check"
+        | "taproot_commitment_verify"
+        | "schnorr_verify"
+        | "pow_check"
+        | "signet_check"
+        | "block_connect" => &["valid"],
         "sighash_legacy" => &["sighash"],
         "sighash_taproot" => &["valid", "sighash"],
         "chain_reset" => &["genesis"],
@@ -68,7 +73,10 @@ fn check_expect(op: &str, expect: &Map<String, Value>) -> Result<(), String> {
         "expect is empty".to_string()
     } else {
         let keys: Vec<&str> = expect.keys().map(String::as_str).collect();
-        format!("expect has no level 1 field of {op} (it has {})", keys.join(", "))
+        format!(
+            "expect has no level 1 field of {op} (it has {})",
+            keys.join(", ")
+        )
     };
     let note = if expect.keys().any(|k| LEVEL2.contains(&k.as_str())) {
         ", since script_error and reason are compared at level 2 only"
@@ -91,7 +99,10 @@ pub fn files(dir: &Path, ext: &str) -> Result<Vec<PathBuf>, String> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&suffix)))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(&suffix))
+        })
         .collect();
     out.sort();
     Ok(out)
@@ -160,7 +171,11 @@ fn load(path: &Path) -> Result<Vec<Case>, String> {
 }
 
 pub fn run(ctx: &mut Ctx, vectors: &Path, subdir: &str) -> Result<(), String> {
-    let ext = if subdir == "block-connect" { "jsonl.gz" } else { "jsonl" };
+    let ext = if subdir == "block-connect" {
+        "jsonl.gz"
+    } else {
+        "jsonl"
+    };
     let dir = vectors.join(subdir);
     let paths = files(&dir, ext)?;
     if paths.is_empty() {
@@ -306,7 +321,9 @@ mod tests {
     fn one_bad_row_refuses_its_file() {
         let good = r#"{"request": {"op": "tx_check"}, "expect": {"valid": true}}"#;
         let bad = r#"{"request": {"op": "tx_check"}, "expect": {}}"#;
-        let e = load_rows("mixed", "mixed.jsonl", &[good, "", bad, good]).err().unwrap();
+        let e = load_rows("mixed", "mixed.jsonl", &[good, "", bad, good])
+            .err()
+            .unwrap();
         assert!(e.starts_with("mixed.jsonl line 3: expect is empty"), "{e}");
     }
 }

@@ -116,9 +116,12 @@ impl<'a> Parser<'a> {
                                 b'b' => out.push('\u{8}'),
                                 b'f' => out.push('\u{c}'),
                                 b'u' => {
-                                    let hex = std::str::from_utf8(self.s.get(self.i..self.i + 4).ok_or("bad \\u")?)
-                                        .map_err(|_| "bad \\u")?;
-                                    let code = u32::from_str_radix(hex, 16).map_err(|_| "bad \\u")?;
+                                    let hex = std::str::from_utf8(
+                                        self.s.get(self.i..self.i + 4).ok_or("bad \\u")?,
+                                    )
+                                    .map_err(|_| "bad \\u")?;
+                                    let code =
+                                        u32::from_str_radix(hex, 16).map_err(|_| "bad \\u")?;
                                     self.i += 4;
                                     out.push(char::from_u32(code).unwrap_or('?'));
                                 }
@@ -131,7 +134,9 @@ impl<'a> Parser<'a> {
                             while end < self.s.len() && (self.s[end] & 0xc0) == 0x80 {
                                 end += 1;
                             }
-                            out.push_str(std::str::from_utf8(&self.s[start..end]).map_err(|_| "bad utf8")?);
+                            out.push_str(
+                                std::str::from_utf8(&self.s[start..end]).map_err(|_| "bad utf8")?,
+                            );
                             self.i = end;
                         }
                     }
@@ -160,14 +165,21 @@ impl<'a> Parser<'a> {
                 }
                 // JSON forbids `+1`, `01`, `.5` and `1.`, and Rust's number parsing accepts them.
                 let int = text.strip_prefix('-').unwrap_or(text).as_bytes();
-                let empty_frac = text.split_once('.').is_some_and(|(_, frac)| !frac.starts_with(|c: char| c.is_ascii_digit()));
-                if !int.first().is_some_and(u8::is_ascii_digit) || (int[0] == b'0' && int.get(1).is_some_and(u8::is_ascii_digit)) || empty_frac {
+                let empty_frac = text
+                    .split_once('.')
+                    .is_some_and(|(_, frac)| !frac.starts_with(|c: char| c.is_ascii_digit()));
+                if !int.first().is_some_and(u8::is_ascii_digit)
+                    || (int[0] == b'0' && int.get(1).is_some_and(u8::is_ascii_digit))
+                    || empty_frac
+                {
                     return Err(format!("bad number {text}"));
                 }
                 if let Ok(v) = text.parse::<i128>() {
                     Ok(Json::Int(v))
                 } else {
-                    text.parse::<f64>().map(Json::Float).map_err(|_| format!("bad number {text}"))
+                    text.parse::<f64>()
+                        .map(Json::Float)
+                        .map_err(|_| format!("bad number {text}"))
                 }
             }
         }
@@ -175,7 +187,10 @@ impl<'a> Parser<'a> {
 }
 
 pub fn parse_json(text: &str) -> Result<Json, String> {
-    let mut p = Parser { s: text.as_bytes(), i: 0 };
+    let mut p = Parser {
+        s: text.as_bytes(),
+        i: 0,
+    };
     let v = p.parse(0)?;
     p.ws();
     if p.i != p.s.len() {
@@ -256,8 +271,11 @@ pub fn parse_network_options(value: Option<&Json>) -> Result<NetworkOptions, Str
             ("testactivationheight", Json::Obj(heights)) => {
                 // Only narrows the integer; `network_params` (chapter 12 section 12.5) holds the range.
                 for (name, height) in heights {
-                    let Json::Int(h) = height else { return Err("activation height must be an integer".into()) };
-                    let h = i32::try_from(*h).map_err(|_| format!("activation height {h} for {name} is out of range"))?;
+                    let Json::Int(h) = height else {
+                        return Err("activation height must be an integer".into());
+                    };
+                    let h = i32::try_from(*h)
+                        .map_err(|_| format!("activation height {h} for {name} is out of range"))?;
                     options.activation_heights.push((name.clone(), h));
                 }
             }
@@ -270,8 +288,10 @@ pub fn parse_network_options(value: Option<&Json>) -> Result<NetworkOptions, Str
                 }
             }
             ("signetchallenge", Json::Str(challenge)) => {
-                let bytes = hex_decode(challenge).filter(|_| !challenge.bytes().any(|c| c.is_ascii_uppercase()));
-                options.signet_challenge = Some(bytes.ok_or("signetchallenge must be lowercase hex")?);
+                let bytes = hex_decode(challenge)
+                    .filter(|_| !challenge.bytes().any(|c| c.is_ascii_uppercase()));
+                options.signet_challenge =
+                    Some(bytes.ok_or("signetchallenge must be lowercase hex")?);
             }
             _ => return Err(format!("unknown or malformed option {key}")),
         }

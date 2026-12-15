@@ -12,7 +12,11 @@ use tooling::{parse_json, Json};
 
 /// One input and one output, an empty scriptSig: valid against an `OP_1` output.
 fn tx() -> String {
-    format!("01000000 01 {} 00000000 00 ffffffff 01 0000000000000000 00 00000000", "00".repeat(32)).replace(' ', "")
+    format!(
+        "01000000 01 {} 00000000 00 ffffffff 01 0000000000000000 00 00000000",
+        "00".repeat(32)
+    )
+    .replace(' ', "")
 }
 
 fn script_verify(id: u32, index: &str, amount: &str) -> Vec<u8> {
@@ -69,14 +73,24 @@ fn malformed_requests_get_bad_request() {
         .expect("start reference-harness");
     let mut stdin = child.stdin.take().unwrap();
     // A harness that exits early closes the pipe; the response count below reports that.
-    let _ = cases.iter().try_for_each(|(line, _, _)| stdin.write_all(line).and_then(|_| stdin.write_all(b"\n")));
+    let _ = cases
+        .iter()
+        .try_for_each(|(line, _, _)| stdin.write_all(line).and_then(|_| stdin.write_all(b"\n")));
     drop(stdin);
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "harness exited with {}", output.status);
+    assert!(
+        output.status.success(),
+        "harness exited with {}",
+        output.status
+    );
 
     let text = String::from_utf8(output.stdout).unwrap();
     let responses: Vec<&str> = text.lines().collect();
-    assert_eq!(responses.len(), cases.len(), "one response per request:\n{text}");
+    assert_eq!(
+        responses.len(),
+        cases.len(),
+        "one response per request:\n{text}"
+    );
     let mut by_id = std::collections::BTreeMap::new();
     for ((_, id, error), response) in cases.iter().zip(responses) {
         let fields = match parse_json(response) {
@@ -84,15 +98,27 @@ fn malformed_requests_get_bad_request() {
             other => panic!("not a JSON object: {response} ({other:?})"),
         };
         assert_eq!(fields.get("id"), Some(id), "{response}");
-        assert_eq!(fields.get("ok"), Some(&Json::Bool(error.is_none())), "{response}");
+        assert_eq!(
+            fields.get("ok"),
+            Some(&Json::Bool(error.is_none())),
+            "{response}"
+        );
         if let Some(error) = error {
-            assert_eq!(fields.get("error"), Some(&Json::Str(error.to_string())), "{response}");
+            assert_eq!(
+                fields.get("error"),
+                Some(&Json::Str(error.to_string())),
+                "{response}"
+            );
         }
         if let Json::Int(id) = id {
             by_id.insert(*id, fields);
         }
     }
-    assert_eq!(by_id[&-16].get("tip"), by_id[&6].get("genesis"), "the chain changed after the regtest reset");
+    assert_eq!(
+        by_id[&-16].get("tip"),
+        by_id[&6].get("genesis"),
+        "the chain changed after the regtest reset"
+    );
 }
 
 /// Sends `lines` to a fresh harness and returns its responses, one per line.
@@ -117,7 +143,11 @@ fn exchange(lines: &[String]) -> Vec<BTreeMap<String, Json>> {
             other => panic!("not a JSON object: {r} ({other:?})"),
         })
         .collect();
-    assert_eq!(responses.len(), lines.len(), "one response per request:\n{text}");
+    assert_eq!(
+        responses.len(),
+        lines.len(),
+        "one response per request:\n{text}"
+    );
     responses
 }
 
@@ -127,11 +157,13 @@ fn regtest_block_1() -> Vec<u8> {
     let mut prev = bcs::hex_decode(genesis).unwrap();
     prev.reverse();
     // Version 1, the null prevout, scriptSig OP_1 OP_0 (BIP34 height 1), one OP_1 output of 0.
-    let coinbase = bcs::hex_decode(&format!(
-        "01000000 01 {} ffffffff 02 5100 ffffffff 01 0000000000000000 01 51 00000000",
-        "00".repeat(32)
+    let coinbase = bcs::hex_decode(
+        &format!(
+            "01000000 01 {} ffffffff 02 5100 ffffffff 01 0000000000000000 01 51 00000000",
+            "00".repeat(32)
+        )
+        .replace(' ', ""),
     )
-    .replace(' ', ""))
     .unwrap();
     let mut header = Vec::new();
     header.extend(0x2000_0000u32.to_le_bytes());
@@ -153,21 +185,57 @@ fn regtest_block_1() -> Vec<u8> {
 fn bad_activation_heights_are_refused_before_the_chain_changes() {
     let block = bcs::hex_encode(&regtest_block_1());
     let reset = |id: u32, network: &str, heights: &str| {
-        format!(r#"{{"id":{id},"op":"chain_reset","network":"{network}","options":{{"testactivationheight":{heights}}}}}"#)
+        format!(
+            r#"{{"id":{id},"op":"chain_reset","network":"{network}","options":{{"testactivationheight":{heights}}}}}"#
+        )
     };
     // (request, expected words in the message)
     let refused = [
-        (reset(3, "regtest", r#"{"segwit":-1}"#), "activation height -1 for segwit is out of range"),
-        (reset(4, "regtest", r#"{"segwit":2147483647}"#), "activation height 2147483647 for segwit is out of range"),
-        (reset(5, "regtest", r#"{"bip34":-2147483649}"#), "activation height -2147483649 for bip34 is out of range"),
+        (
+            reset(3, "regtest", r#"{"segwit":-1}"#),
+            "activation height -1 for segwit is out of range",
+        ),
+        (
+            reset(4, "regtest", r#"{"segwit":2147483647}"#),
+            "activation height 2147483647 for segwit is out of range",
+        ),
+        (
+            reset(5, "regtest", r#"{"bip34":-2147483649}"#),
+            "activation height -2147483649 for bip34 is out of range",
+        ),
         // These two would wrap to 0 and 5 if narrowed to 32 bits before the check.
-        (reset(6, "regtest", r#"{"csv":4294967296}"#), "activation height 4294967296 for csv is out of range"),
-        (reset(7, "regtest", r#"{"cltv":4294967301}"#), "activation height 4294967301 for cltv is out of range"),
-        (reset(8, "regtest", r#"{"dersig":170141183460469231731687303715884105728}"#), "must be an integer"),
-        (reset(9, "regtest", r#"{"segwit":"5"}"#), "must be an integer"),
-        (reset(10, "regtest", r#"{"taproot":-1}"#), "activation height -1 for taproot is out of range"),
-        (reset(11, "regtest", r#"{"taproot":5}"#), "unknown deployment taproot"),
-        (reset(12, "main", r#"{"segwit":-1}"#), "not allowed on mainnet"),
+        (
+            reset(6, "regtest", r#"{"csv":4294967296}"#),
+            "activation height 4294967296 for csv is out of range",
+        ),
+        (
+            reset(7, "regtest", r#"{"cltv":4294967301}"#),
+            "activation height 4294967301 for cltv is out of range",
+        ),
+        (
+            reset(
+                8,
+                "regtest",
+                r#"{"dersig":170141183460469231731687303715884105728}"#,
+            ),
+            "must be an integer",
+        ),
+        (
+            reset(9, "regtest", r#"{"segwit":"5"}"#),
+            "must be an integer",
+        ),
+        (
+            reset(10, "regtest", r#"{"taproot":-1}"#),
+            "activation height -1 for taproot is out of range",
+        ),
+        (
+            reset(11, "regtest", r#"{"taproot":5}"#),
+            "unknown deployment taproot",
+        ),
+        (
+            reset(12, "main", r#"{"segwit":-1}"#),
+            "not allowed on mainnet",
+        ),
     ];
     let mut lines = vec![
         r#"{"id":1,"op":"chain_reset","network":"regtest"}"#.to_string(),
@@ -176,13 +244,26 @@ fn bad_activation_heights_are_refused_before_the_chain_changes() {
     lines.extend(refused.iter().map(|(request, _)| request.clone()));
     lines.push(r#"{"id":13,"op":"chain_tip"}"#.into());
     lines.push(reset(14, "regtest", r#"{"segwit":0}"#));
-    lines.push(reset(15, "testnet4", r#"{"bip34":2147483646,"dersig":0,"cltv":0,"csv":0,"segwit":2147483646}"#));
+    lines.push(reset(
+        15,
+        "testnet4",
+        r#"{"bip34":2147483646,"dersig":0,"cltv":0,"csv":0,"segwit":2147483646}"#,
+    ));
     lines.push(r#"{"id":16,"op":"chain_tip"}"#.into());
     let responses = exchange(&lines);
 
-    assert_eq!(responses[1].get("height"), Some(&Json::Int(1)), "{:?}", responses[1]);
+    assert_eq!(
+        responses[1].get("height"),
+        Some(&Json::Int(1)),
+        "{:?}",
+        responses[1]
+    );
     for ((request, message), response) in refused.iter().zip(&responses[2..]) {
-        assert_eq!(response.get("error"), Some(&Json::Str("bad_request".into())), "{request}");
+        assert_eq!(
+            response.get("error"),
+            Some(&Json::Str("bad_request".into())),
+            "{request}"
+        );
         let text = match response.get("message") {
             Some(Json::Str(text)) => text.as_str(),
             other => panic!("{request}: message {other:?}"),
@@ -190,13 +271,32 @@ fn bad_activation_heights_are_refused_before_the_chain_changes() {
         assert!(text.contains(message), "{request}: {text}");
     }
     let tip = &responses[2 + refused.len()];
-    assert_eq!(tip.get("height"), Some(&Json::Int(1)), "a refused reset replaced the chain: {tip:?}");
+    assert_eq!(
+        tip.get("height"),
+        Some(&Json::Int(1)),
+        "a refused reset replaced the chain: {tip:?}"
+    );
     assert_eq!(tip.get("tip"), responses[1].get("tip"));
     let accepted = &responses[3 + refused.len()..];
-    assert_eq!(accepted[0].get("genesis"), responses[0].get("genesis"), "{:?}", accepted[0]);
+    assert_eq!(
+        accepted[0].get("genesis"),
+        responses[0].get("genesis"),
+        "{:?}",
+        accepted[0]
+    );
     let testnet4 = "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043";
-    assert_eq!(accepted[1].get("genesis"), Some(&Json::Str(testnet4.into())), "{:?}", accepted[1]);
-    assert_eq!(accepted[2].get("tip"), Some(&Json::Str(testnet4.into())), "{:?}", accepted[2]);
+    assert_eq!(
+        accepted[1].get("genesis"),
+        Some(&Json::Str(testnet4.into())),
+        "{:?}",
+        accepted[1]
+    );
+    assert_eq!(
+        accepted[2].get("tip"),
+        Some(&Json::Str(testnet4.into())),
+        "{:?}",
+        accepted[2]
+    );
 }
 
 #[test]
@@ -208,7 +308,9 @@ fn bad_delivery_options_are_refused_before_the_chain_changes() {
         format!(r#"{{"id":{id},"op":"chain_process_block","block":"{block}","now":{now}{extra}}}"#)
     };
     let headers = |id: u32, extra: &str| {
-        format!(r#"{{"id":{id},"op":"chain_process_headers","headers":["{header}"],"now":{now}{extra}}}"#)
+        format!(
+            r#"{{"id":{id},"op":"chain_process_headers","headers":["{header}"],"now":{now}{extra}}}"#
+        )
     };
     let refused = [
         process(2, r#","via":"rppc""#),
@@ -233,7 +335,11 @@ fn bad_delivery_options_are_refused_before_the_chain_changes() {
     let genesis = responses[0]["genesis"].clone();
     for (request, response) in refused.iter().zip(&responses[1..]) {
         assert_eq!(response.get("ok"), Some(&Json::Bool(false)), "{request}");
-        assert_eq!(response.get("error"), Some(&Json::Str("bad_request".into())), "{request}");
+        assert_eq!(
+            response.get("error"),
+            Some(&Json::Str("bad_request".into())),
+            "{request}"
+        );
     }
     let tips = match &responses[11]["tips"] {
         Json::Arr(tips) => tips.clone(),
@@ -243,13 +349,26 @@ fn bad_delivery_options_are_refused_before_the_chain_changes() {
         [Json::Obj(tip)] => tip["hash"] == genesis,
         _ => false,
     };
-    assert!(only_genesis, "a refused request changed the chain: {tips:?}");
+    assert!(
+        only_genesis,
+        "a refused request changed the chain: {tips:?}"
+    );
     let mut hash = bcs::sha256d(&bcs::hex_decode(header).unwrap());
     hash.reverse();
     let hash = Json::Str(bcs::hex_encode(&hash));
-    assert_eq!(responses[12].get("result"), Some(&Json::Str("accepted".into())), "{:?}", responses[12]);
+    assert_eq!(
+        responses[12].get("result"),
+        Some(&Json::Str("accepted".into())),
+        "{:?}",
+        responses[12]
+    );
     assert_eq!(responses[12].get("best_header"), Some(&hash));
-    assert_eq!(responses[13].get("result"), Some(&Json::Str("accepted".into())), "{:?}", responses[13]);
+    assert_eq!(
+        responses[13].get("result"),
+        Some(&Json::Str("accepted".into())),
+        "{:?}",
+        responses[13]
+    );
     assert_eq!(responses[13].get("tip"), Some(&hash));
     assert_eq!(responses[13].get("height"), Some(&Json::Int(1)));
 }

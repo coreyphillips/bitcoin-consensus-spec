@@ -123,7 +123,10 @@ fn a_row_without_a_level1_expectation_fails_the_run() {
                 assert_eq!(code, 1, "{what}");
                 assert_eq!(verdict(&out), "RESULT: FAIL", "{what}");
                 assert!(out.contains(&defect), "{what}");
-                assert!(out.contains("add the expected value of at least one of valid"), "{what}");
+                assert!(
+                    out.contains("add the expected value of at least one of valid"),
+                    "{what}"
+                );
             }
         }
     }
@@ -135,7 +138,10 @@ fn partial_expectations_pass() {
     dir.file(
         "partial.jsonl",
         &[
-            (tx_check(), json!({"valid": false, "reason": "bad-txns-vin-empty"})),
+            (
+                tx_check(),
+                json!({"valid": false, "reason": "bad-txns-vin-empty"}),
+            ),
             (params("main"), json!({"default_port": 8333})),
             (params("main"), json!({"signet_challenge": null})),
         ],

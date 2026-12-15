@@ -3,6 +3,7 @@ name = "conformance-runner"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Runs the bitcoin-consensus-spec conformance suites against any harness that speaks conformance/PROTOCOL.md"
 
 [[bin]]

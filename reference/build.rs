@@ -93,10 +93,14 @@ pub(crate) fn extract(text: &str, file_name: &str) -> Result<String, String> {
             }
             let fence = unquoted.starts_with("```") || unquoted.starts_with("~~~");
             if fence && quoted {
-                return Err(format!("{at}: code blocks must not be inside a block quote"));
+                return Err(format!(
+                    "{at}: code blocks must not be inside a block quote"
+                ));
             }
             if trimmed.starts_with("~~~") {
-                return Err(format!("{at}: open code blocks with three backticks, not tildes"));
+                return Err(format!(
+                    "{at}: open code blocks with three backticks, not tildes"
+                ));
             }
         }
         let Some(rest) = trimmed.strip_prefix("```") else {
@@ -140,7 +144,9 @@ pub(crate) fn extract(text: &str, file_name: &str) -> Result<String, String> {
         }
     }
     if let Some(opened) = opened_at {
-        return Err(format!("spec/{file_name}:{opened}: code block is never closed"));
+        return Err(format!(
+            "spec/{file_name}:{opened}: code block is never closed"
+        ));
     }
     Ok(out)
 }
@@ -161,7 +167,13 @@ fn after_list_marker(line: &str) -> Option<&str> {
 fn module_name(stem: &str) -> String {
     let cleaned: String = stem
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
     if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         format!("ch{cleaned}")
