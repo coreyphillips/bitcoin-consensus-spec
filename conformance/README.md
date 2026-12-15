@@ -275,7 +275,10 @@ combinations (plus the same `tx_check`s, with Core's reject reason at level 2).
 - **custom** (`vectors/custom/*.jsonl`). Each line is `{"name", "request", "expect"}`: the request
   (a `PROTOCOL.md` request without `id`) is sent as it is, and every field of `expect` must match
   the response, `script_error` and `reason` at level 2 and every other field (`valid`, `sighash`,
-  ...) at level 1. The cases cover rules Core's vectors do not reach (see `vectors/custom/README.md`).
+  ...) at level 1. A row whose `expect` holds no level 1 response field of its operation (an empty
+  one, or `script_error` or `reason` alone) stops the suite with its file and line, and no
+  `--known-failures` entry waives it. A field expected as `null` must be in the response as `null`.
+  The cases cover rules Core's vectors do not reach (see `vectors/custom/README.md`).
 - **pow** (`vectors/pow/*.jsonl`). The same format and scoring as `custom`, for the chapter 09
   operations `pow_compact`, `pow_check` and `pow_next_work`: compact targets, the proof-of-work
   limit, retargeting and the minimum-difficulty rules of every network (see `vectors/pow/README.md`).
