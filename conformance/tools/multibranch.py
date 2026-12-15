@@ -1,7 +1,7 @@
 """Sends the same seeded random multi-branch regtest scenarios to two chain harnesses and compares
 the chain state after every step.
 
-Usage:
+Usage (Python 3.9 or newer):
   python3 multibranch.py --a <harness command> --b <harness command>
                          [--scenarios N] [--seed S] [--only I] [--log FILE]
 
@@ -26,6 +26,12 @@ import random
 import sys
 import time
 from pathlib import Path
+
+# make_block uses Random.randbytes, new in 3.9. An older python3 would only fail on the first
+# block, after both harnesses had started.
+if sys.version_info < (3, 9):
+    sys.exit(f"multibranch.py needs Python 3.9 or newer, and {sys.executable} is "
+             f"{'.'.join(map(str, sys.version_info[:3]))}. Run it with a newer python3.")
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))

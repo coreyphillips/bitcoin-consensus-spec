@@ -33,6 +33,8 @@ The weekly `core` workflow runs 20,000 requests per domain with a new seed each 
 
 After every chain operation, the trunk included, both harnesses are asked for `chain_tip`, `chain_tips` and `utxo_hash`, and the answers must be identical. The first difference ends the scenario and prints the seed, the scenario, the step and both chain states. Per-request results are diagnostics (PROTOCOL.md section 4.9) and are not compared.
 
+`multibranch.py` needs Python 3.9 or newer. An older `python3` stops it with that message before either harness starts.
+
 ```sh
 cargo build --release -p bitcoin-consensus-spec --bin reference-harness
 BCS_BITCOIND=<v32.1 bitcoind> python3 conformance/tools/multibranch.py --scenarios 500 --seed 1 \
