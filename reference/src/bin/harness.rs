@@ -61,6 +61,27 @@ fn get_index(req: &Fields) -> Result<usize, BadRequest> {
     usize::try_from(get_int(req, "index")?).map_err(|_| BadRequest("index out of range".into()))
 }
 
+/// `via` of `chain_process_block` and `chain_process_headers` (PROTOCOL.md section 4.9): whether the
+/// peer-to-peer checks apply. Absent means `p2p`; any value but `p2p` or `rpc` is refused, so that
+/// a misspelt `rpc` is not delivered as a peer's block.
+fn get_via_p2p(req: &Fields) -> Result<bool, BadRequest> {
+    match req.get("via") {
+        None => Ok(true),
+        Some(Json::Str(v)) if v == "p2p" => Ok(true),
+        Some(Json::Str(v)) if v == "rpc" => Ok(false),
+        Some(_) => Err(BadRequest("via must be \"p2p\" or \"rpc\"".into())),
+    }
+}
+
+/// `requested` of `chain_process_block`; absent means true.
+fn get_requested(req: &Fields) -> Result<bool, BadRequest> {
+    match req.get("requested") {
+        None => Ok(true),
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(_) => Err(BadRequest("requested must be a boolean".into())),
+    }
+}
+
 fn get_consensus(req: &Fields) -> Result<ConsensusParams, BadRequest> {
     let network = parse_network(get_str(req, "network")?).map_err(BadRequest)?;
     Ok(network_params(network, &NetworkOptions::default()).map_err(BadRequest)?.consensus)
@@ -497,19 +518,16 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                 "chain_process_block" => {
                     let bytes = get_hex(req, "block")?;
                     let now = get_i64(req, "now")?;
-                    let via = match req.get("via") {
-                        Some(Json::Str(v)) => v.clone(),
-                        _ => "p2p".to_string(),
-                    };
-                    let requested = !matches!(req.get("requested"), Some(Json::Bool(false)));
+                    let via_p2p = get_via_p2p(req)?;
+                    let requested = get_requested(req)?;
                     let (result, reason) = match deserialize_block(&bytes) {
                         Err(e) => ("mutated", e.0.to_string()),
                         Ok(block) => {
                             let parent_height = state.tree.get(&block.header.prev_block).map(|p| p.height);
                             let segwit = parent_height.map(|h| h + 1 >= state.params.consensus.segwit_height);
-                            if via == "p2p" && segwit.is_some() && is_block_mutated(&block, segwit.unwrap()) {
+                            if via_p2p && segwit.is_some() && is_block_mutated(&block, segwit.unwrap()) {
                                 ("mutated", "block-mutated".to_string())
-                            } else if via == "p2p" && !p2p_block_work_acceptable(state, &block.header) {
+                            } else if via_p2p && !p2p_block_work_acceptable(state, &block.header) {
                                 let failure = p2p_low_work_failure(state, &block, now);
                                 (
                                     match failure.kind {
@@ -554,6 +572,7 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                 }
                 "chain_process_headers" => {
                     let now = get_i64(req, "now")?;
+                    let via_p2p = get_via_p2p(req)?;
                     let items = match field(req, "headers")? {
                         Json::Arr(items) => items.clone(),
                         _ => return Err(BadRequest("headers must be an array".into())),
@@ -569,7 +588,6 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                         }
                         headers.push(read_block_header(&mut Reader::new(&bytes)).map_err(|_| BadRequest("bad header".into()))?);
                     }
-                    let via_p2p = !matches!(req.get("via"), Some(Json::Str(v)) if v == "rpc");
                     if via_p2p && !headers_message_acceptable(state, &headers) {
                         let mut fields = obj(vec![
                             ("result", Json::Str("invalid".into())),

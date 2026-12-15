@@ -1,7 +1,8 @@
 //! A corpus file must reach its checks from its own reset. One harness replays many files in turn
 //! (each worker of `--jobs` keeps its own), so a check reached without that reset would read the
 //! chain the previous file left. These run `bcs-conformance corpus` with a stub harness that keeps
-//! its chain across files, as a real one does, and assert the exit status and the verdict.
+//! its chain across files, as a real one does, and assert the exit status and the verdict. The
+//! same holds for a file with a malformed event, which fails whatever the stub answers.
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -181,6 +182,54 @@ fn files_that_start_with_a_reset_share_a_harness() {
             let (code, out) = dir.run(jobs, &files.map(PathBuf::as_path), None);
             assert_eq!(code, 0, "--jobs {jobs} {files:?}:\n{out}");
             assert_eq!(verdict(&out), "RESULT: PASS", "{out}");
+        }
+    }
+}
+
+#[test]
+fn a_malformed_event_fails_whatever_the_list_waives() {
+    let dir = Dir::new("malformed");
+    let headers = json!({"type": "headers", "headers": ["0011"], "now": 1, "via": "rpc"});
+    let mut delivery = block();
+    delivery["via"] = json!("rppc");
+    let mut work = check(1, 0);
+    work["chainwork"] = json!(0);
+    // The stub fails the headers request and accepts the rest. Before these fields were checked,
+    // an entry for that error, or no entry, passed each file.
+    let cases = [
+        (
+            "badheader",
+            headers,
+            "event 1 headers: headers[0] is 2 bytes, not 80",
+        ),
+        (
+            "delivery",
+            delivery,
+            "event 1 block: via is \"rppc\", not \"p2p\" or \"rpc\"",
+        ),
+        (
+            "wrongwork",
+            work,
+            "event 1 check: chainwork is 0, not 64 hex digits",
+        ),
+    ];
+    for (name, event, error) in cases {
+        let file = dir.corpus(name, &[reset(json!({})), event]);
+        let waiver = format!("corpus {name} errors from event 1\n");
+        for known in [None, Some(waiver.as_str())] {
+            let (code, out) = dir.run(1, &[&file], known);
+            let what = format!("{name} known {known:?}:\n{out}");
+            assert_eq!(code, 1, "{what}");
+            assert_eq!(verdict(&out), "RESULT: FAIL", "{what}");
+            // The file's row, then its error.
+            let lines: Vec<&str> = out.lines().collect();
+            let at = lines
+                .iter()
+                .position(|l| l.trim() == format!("error: {error}"));
+            assert!(
+                at.is_some_and(|i| lines[i - 1].starts_with(&format!("{name} "))),
+                "{what}"
+            );
         }
     }
 }

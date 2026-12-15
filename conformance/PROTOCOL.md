@@ -191,6 +191,8 @@ Delivers a full block, as if it arrived from a peer or through block submission,
 | `via` | string, optional | How Bitcoin Core received the block when the scenario was recorded: `p2p` (default) or `rpc` (block submission). For `p2p`, the implementation MUST first apply the peer-to-peer checks of specification chapter 14 section 14.4 (`is_block_mutated`, `p2p_block_work_acceptable`). |
 | `requested` | bool, optional | For `via: p2p`, whether Bitcoin Core had requested the block (default true). The implementation MUST pass it to block processing as specification chapter 11 section 11.6 step 4 requires. |
 
+Another `via` value, or a `requested` that is not a boolean, is a `bad_request`, answered before the chain changes. An absent field takes its default.
+
 Ignoring `via` or `requested` can change the active tip: an unrequested block that is reduced to its header, or a mutated block that is dropped, is not linked when its descendants arrive. No recorded scenario reaches such a tip, though: in the corpus these fields change only the chain tip sets, so an implementation that ignores them fails only with `bcs-conformance --fail-on-tips` (CORPUS.md section 4).
 
 Recorded scenarios already contain the bytes Bitcoin Core actually validated. In particular, where `submitblock` would have added the default coinbase witness reserved value (Bitcoin Core's `UpdateUncommittedBlockStructures`), the recorded block already contains it, so no RPC behaviour needs to be emulated.
@@ -223,7 +225,7 @@ Delivers block headers (80 bytes each), as in a `headers` message (chapter 14), 
 |---|---|---|
 | `headers` | array of hex | Headers in order; each must connect to a known header or to the previous one in the array |
 | `now` | integer | Current time |
-| `via` | string, optional | `p2p` (default): the headers arrived in one `headers` message, and the whole message is dropped unless it passes the message-level checks of specification chapter 14 (`headers_message_acceptable`). `rpc`: header submission by an operator (one header per request), processed directly. |
+| `via` | string, optional | `p2p` (default): the headers arrived in one `headers` message, and the whole message is dropped unless it passes the message-level checks of specification chapter 14 (`headers_message_acceptable`). `rpc`: header submission by an operator (one header per request), processed directly. Another value is a `bad_request`. |
 
 | Response field | Type | Meaning |
 |---|---|---|
