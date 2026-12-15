@@ -7,6 +7,7 @@ One entry per specification version. A version is `v<core-release>-<revision>` (
 Pinned to Bitcoin Core v32.1, commit `f0de87f040621468b956f01f526a43a010310501`. No consensus rule changed; these are corrections and clarifications.
 
 - Chapter 00: the conformance classes list the `pow`, `signet`, `params`, `block-connect` and `peer-sync` suites. Section 0.1 points to this file.
+- Chapter 00 section 0.5: differences in chain tip sets fail a run with `--fail-on-tips`, a flag separate from `--fail-on-level2`. `peer-sync` serves the recorded blocks on top of each scenario's final chain that Core rejects, not every rejected block; Appendix B says the same.
 - Chapter 04: signature operation counting stops only at a push whose length field or data runs past the end of the script; the 520-byte push limit does not apply (section 4.9). The `OP_SUCCESSx` paragraph points to chapter 07 section 7.2.
 - Chapter 05: with `DERSIG`, the encoding check constrains the form of R and S, not their size (section 5.5.1). The order in which `OP_CHECKMULTISIG` pops its operands is stated exactly.
 - Chapter 06: a note that the code rehashes taproot's `SIGHASH_SINGLE` output on every signature check, where Bitcoin Core hashes it once per input.
