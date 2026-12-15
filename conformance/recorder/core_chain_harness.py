@@ -4,9 +4,12 @@ by Bitcoin Core v32.1 itself.
 
 Every chain_reset starts a fresh regtest bitcoind (no network, no wallet) with
 the requested consensus options, or a custom signet one for network "signet"
-with a "signetchallenge" option; every event first sets the node clock with
-setmocktime(now). Blocks go through submitblock, headers through submitheader,
-invalidations through invalidateblock.
+with a "signetchallenge" option. On regtest every event first sets the node
+clock with setmocktime(now); a signet node, which refuses setmocktime, is
+restarted with -mocktime=now when its clock would judge a header of the event
+differently (Node.set_now, and recorder/README.md for the cases it refuses).
+Blocks go through submitblock, headers through submitheader, invalidations
+through invalidateblock.
 
 For events recorded as P2P deliveries ("via": "p2p", the default) the harness
 reproduces the places where Core's P2P block and headers handling differs from
@@ -53,6 +56,10 @@ OPS = ["info", "chain_reset", "chain_process_block", "chain_process_headers", "c
        "chain_tip", "chain_tips", "utxo_hash"]
 MIN_BLOCKS_TO_KEEP = 288
 ANTI_DOS_BUFFER = 144
+MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60
+MAX_MOCKTIME = (1 << 32) - 1  # setmocktime's bound
+# How far the real clock may advance between the harness reading it and Core judging a header.
+REAL_CLOCK_MARGIN = 600
 
 
 class RPCError(Exception):
@@ -95,11 +102,13 @@ def core_version():
 
 class Node:
     def __init__(self, network, options):
+        unknown = set((options or {}).keys()) - {"testactivationheight", "test", "vbparams", "signetchallenge"}
+        if unknown:
+            raise BadRequest("unsupported options: %s" % ", ".join(sorted(unknown)))
         self.dir = tempfile.mkdtemp(prefix="bcs-harness-")
-        self.port = free_port()
         self.id = 0
         self.network = network
-        args = [BITCOIND, "-" + network, "-datadir=" + self.dir, "-rpcport=%d" % self.port,
+        args = [BITCOIND, "-" + network, "-datadir=" + self.dir,
                 "-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1", "-server=1", "-listen=0", "-connect=0",
                 "-dnsseed=0", "-fixedseeds=0", "-discover=0", "-natpmp=0", "-listenonion=0",
                 "-disablewallet", "-printtoconsole=0", "-rpcthreads=4", "-rpcservertimeout=600",
@@ -114,10 +123,18 @@ class Node:
             args.append("-vbparams=" + vb)
         if "signetchallenge" in (options or {}):
             args.append("-signetchallenge=" + options["signetchallenge"])
-        unknown = set((options or {}).keys()) - {"testactivationheight", "test", "vbparams", "signetchallenge"}
-        if unknown:
-            raise BadRequest("unsupported options: %s" % ", ".join(sorted(unknown)))
-        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.args = args
+        # The node's clock: the setmocktime value on regtest, the -mocktime value on signet, None
+        # while it is the real clock.
+        self.mocktime = None
+        # Set once a restart may have changed which of two equal-work blocks Core prefers.
+        self.tiebreak_lost = False
+        self.launch([])
+
+    def launch(self, extra):
+        self.port = free_port()
+        self.proc = subprocess.Popen(self.args + ["-rpcport=%d" % self.port] + extra,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.conn = None
         self.auth = None
         deadline = time.time() + 120
@@ -134,7 +151,6 @@ class Node:
                     raise RuntimeError("bitcoind did not come up")
                 self.conn = None
                 time.sleep(0.05)
-        self.mocktime = None
 
     def call(self, method, *params):
         if self.auth is None:
@@ -158,7 +174,7 @@ class Node:
             raise RPCError(obj["error"].get("code"), obj["error"].get("message"))
         return obj["result"]
 
-    def stop(self):
+    def shutdown(self):
         try:
             self.call("stop")
         except Exception:
@@ -168,28 +184,85 @@ class Node:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
+
+    def stop(self):
+        self.shutdown()
         if KEEP:
             log("kept datadir %s" % self.dir)
         else:
             shutil.rmtree(self.dir, ignore_errors=True)
 
-    # ------------------------------------------------------------ helpers
+    # ------------------------------------------------------------ clock
 
-    def set_now(self, now):
+    def set_now(self, now, hdrs=()):
+        """Give the node the event clock `now` before it is given the headers `hdrs`."""
         if now is None:
             return
         now = int(now)
         if now <= 0:
             raise BadRequest("now must be positive")
-        if self.network != "regtest":
-            # setmocktime is regtest only. Core then judges a future timestamp by its real clock,
-            # which gives the same answer only for a block dated before `now + 2 hours`.
-            if now > time.time():
-                raise BadRequest("now is ahead of the real clock, which a %s node cannot mock" % self.network)
+        if self.network == "regtest":
+            if now != self.mocktime:
+                self.call("setmocktime", now)
+                self.mocktime = now
             return
-        if now != self.mocktime:
-            self.call("setmocktime", now)
-            self.mocktime = now
+        # setmocktime is regtest only, so a signet node gets a mock clock only from -mocktime at
+        # startup. The clock decides nothing but "time-too-new" (validation.cpp, v32.1), so the
+        # node restarts only when its clock would judge one of these headers differently. Core
+        # does not judge a header it already has.
+        if any(self.too_new(hd.time) != (hd.time > now + MAX_FUTURE_BLOCK_TIME)
+               and self.header(hd.hash_hex()) is None for hd in hdrs):
+            self.restart_at(now)
+
+    def too_new(self, t):
+        """Whether the node's clock rejects a header dated `t` as too far ahead, or None if the
+        real clock may cross that boundary while the event runs."""
+        if self.mocktime is not None:
+            return t > self.mocktime + MAX_FUTURE_BLOCK_TIME
+        real = int(time.time())
+        if t <= real + MAX_FUTURE_BLOCK_TIME:
+            return False
+        if t > real + REAL_CLOCK_MARGIN + MAX_FUTURE_BLOCK_TIME:
+            return True
+        return None
+
+    def restart_at(self, now):
+        """Restart the node on the same data directory with -mocktime=now. Every refusal comes
+        before the node stops."""
+        if now > MAX_MOCKTIME:
+            raise BadRequest("now is above %d, which Core does not accept as a mock time" % MAX_MOCKTIME)
+        info = self.tip()
+        if self.header(info["bestblockhash"])["time"] > now + MAX_FUTURE_BLOCK_TIME:
+            # node/chainstate.cpp refuses to load such a chain ("appears to be from the future").
+            raise BadRequest("the active tip is dated more than 2 hours after now, so a %s node "
+                             "cannot be restarted with this clock" % self.network)
+        tips = self.chain_tips()
+        if self.fork_has_data(tips):
+            self.tiebreak_lost = True
+        self.shutdown()
+        self.launch(["-mocktime=%d" % now])
+        self.mocktime = now
+        if self.chain_tips() != tips or self.tip()["bestblockhash"] != info["bestblockhash"]:
+            raise RuntimeError("the chain changed when the node restarted to set its clock")
+
+    def chain_tips(self):
+        return sorted((t["hash"], t["height"], t["branchlen"], t["status"]) for t in self.call("getchaintips"))
+
+    def fork_has_data(self, tips):
+        """Whether a block off the active chain has its data stored. Core breaks a tie in work by
+        the order in which blocks became connectable; on startup it ranks the active chain first
+        and leaves every other tie to memory addresses."""
+        for h, _, branchlen, status in tips:
+            if status == "active":
+                continue
+            for _ in range(branchlen):
+                hdr = self.header(h)
+                if hdr["nTx"] > 0:
+                    return True
+                h = hdr["previousblockhash"]
+        return False
+
+    # ------------------------------------------------------------ helpers
 
     def header(self, h):
         try:
@@ -325,11 +398,14 @@ class Node:
         total = int(start["chainwork"], 16) + sum(blocklib.block_proof(hd.bits) for hd in hdrs)
         return total >= self.antidos_threshold(self.tip())
 
-    def process_headers(self, hdrs_hex, via):
+    @staticmethod
+    def parse_headers(hdrs_hex):
         try:
-            hdrs = [blocklib.Header(bytes.fromhex(x)) for x in hdrs_hex]
+            return [blocklib.Header(bytes.fromhex(x)) for x in hdrs_hex]
         except (ValueError, blocklib.DecodeError) as e:
             raise BadRequest("bad header: %s" % e)
+
+    def process_headers(self, hdrs, via):
         if via not in ("p2p", "rpc"):
             raise BadRequest("via must be p2p or rpc")
         if not hdrs:
@@ -387,8 +463,13 @@ class Harness:
                 raw = bytes.fromhex(req["block"])
             except ValueError:
                 raise BadRequest("block is not hex")
-            node.set_now(req["now"])
-            result, reason = node.process_block(raw, req.get("via", "p2p"), req.get("requested", True))
+            via = req.get("via", "p2p")
+            if via not in ("p2p", "rpc"):
+                raise BadRequest("via must be p2p or rpc")
+            # Only the block's own header is judged against the clock; bytes too short to hold
+            # one never reach that check.
+            node.set_now(req["now"], [blocklib.Header(raw[:80])] if len(raw) >= 80 else [])
+            result, reason = node.process_block(raw, via, req.get("requested", True))
             out = {"result": result}
             if reason:
                 out["reason"] = reason
@@ -398,8 +479,12 @@ class Harness:
             node = self.need_node()
             if "headers" not in req or "now" not in req:
                 raise BadRequest("headers and now are required")
-            node.set_now(req["now"])
-            result, reason, index = node.process_headers(req["headers"], req.get("via", "p2p"))
+            hdrs = node.parse_headers(req["headers"])
+            via = req.get("via", "p2p")
+            if via not in ("p2p", "rpc"):
+                raise BadRequest("via must be p2p or rpc")
+            node.set_now(req["now"], hdrs)
+            result, reason, index = node.process_headers(hdrs, via)
             out = {"result": result}
             if reason:
                 out["reason"] = reason
@@ -409,6 +494,11 @@ class Harness:
             return out
         if op == "chain_invalidate":
             node = self.need_node()
+            if node.tiebreak_lost:
+                raise BadRequest("the node restarted to set its clock while a block off the active chain "
+                                 "had data, so it may no longer break ties in work as it did; "
+                                 "an invalidation could then reach a different tip")
+            # invalidateblock does not read the clock, so a signet node is not restarted for it.
             node.set_now(req.get("now"))
             try:
                 node.call("invalidateblock", req["hash"])
