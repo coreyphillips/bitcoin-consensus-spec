@@ -6,7 +6,7 @@ Targeted cases written for this project, each with the response Bitcoin Core v32
 
 `taproot.jsonl` (from `generate_taproot.py`) calls `taproot_commitment_verify` and `sighash_taproot` directly. The `bip341` suite only ever expects a valid commitment and only hashes key path spends without an annex, so a harness that ignored the parity bit or the control block size rule, or dropped `annex`, `leaf_hash` or `codesep_pos`, passed every suite. The commitment cases change one thing at a time in a correct control block: the parity bit (for an odd and an even output key), the path (node order, one byte, one node fewer, another leaf's path), the script, the leaf version, the internal key and the output key. They also cover the size rule: 0, 32, 34, 64 and 96 bytes, and a correct path of 129 nodes next to one of 128. The sighash cases hash every valid hash type on the key path with an annex and on the script path with and without an annex and `codesep_pos`, with annexes of 1 and 300 bytes. They also cover the two ways the algorithm fails: an invalid hash type, and `SIGHASH_SINGLE` with no output at the input's index.
 
-Format: JSON lines, one case per line, `{"name": ..., "request": <a PROTOCOL.md request without id>, "expect": <response fields that must match>}`. `valid` is scored at level 1; `script_error` and `reason` at level 2.
+Format: JSON lines, one case per line, `{"name": ..., "request": <a PROTOCOL.md request without id>, "expect": <response fields that must match>}`. `valid` is scored at level 1; `script_error` and `reason` at level 2. `expect` must hold at least one level 1 field of the operation, or the runner refuses the file.
 
 Regenerate with:
 
