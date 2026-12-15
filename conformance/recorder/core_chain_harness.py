@@ -23,7 +23,9 @@ the RPCs (net_processing.cpp and validation.cpp, v32.1):
 - a headers message is ignored entirely if any header fails proof of work or
   the headers are not continuous, ignored if the first header does not connect,
   and ignored if its chain work is below the anti-DoS threshold (unless its last
-  header is already an ancestor of the tip).
+  header is already an ancestor of the tip). Such a message is answered
+  "invalid" with reason "headers-message-rejected" and no index, as the
+  reference harness answers it.
 
 Run inside the recorder image: python3 core_chain_harness.py
 """
@@ -309,28 +311,32 @@ class Node:
             return "temporary", "time-too-new"
         return "invalid", msg
 
+    def headers_message_acceptable(self, hdrs):
+        """Whether Core processes a headers message at all (specification chapter 14)."""
+        if not all(blocklib.check_proof_of_work(hd.hash(), hd.bits) for hd in hdrs):
+            return False
+        if not blocklib.headers_continuous(hdrs):
+            return False
+        start = self.header(hdrs[0].prev_hex())
+        if start is None:
+            return False
+        if self.is_ancestor_of_tip(hdrs[-1].hash_hex()):
+            return True
+        total = int(start["chainwork"], 16) + sum(blocklib.block_proof(hd.bits) for hd in hdrs)
+        return total >= self.antidos_threshold(self.tip())
+
     def process_headers(self, hdrs_hex, via):
         try:
             hdrs = [blocklib.Header(bytes.fromhex(x)) for x in hdrs_hex]
         except (ValueError, blocklib.DecodeError) as e:
             raise BadRequest("bad header: %s" % e)
+        if via not in ("p2p", "rpc"):
+            raise BadRequest("via must be p2p or rpc")
         if not hdrs:
             return "accepted", None, None
-        if via == "p2p":
-            for i, hd in enumerate(hdrs):
-                if not blocklib.check_proof_of_work(hd.hash(), hd.bits):
-                    return "invalid", "high-hash", i
-            if not blocklib.headers_continuous(hdrs):
-                return "invalid", "non-continuous-headers", 0
-            start = self.header(hdrs[0].prev_hex())
-            if start is None:
-                return "orphan", "prev-blk-not-found", 0
-            if not self.is_ancestor_of_tip(hdrs[-1].hash_hex()):
-                total = int(start["chainwork"], 16) + sum(blocklib.block_proof(hd.bits) for hd in hdrs)
-                if total < self.antidos_threshold(self.tip()):
-                    return "invalid", "too-little-chainwork", 0
-        elif via != "rpc":
-            raise BadRequest("via must be p2p or rpc")
+        # No header of a dropped message reaches Core, so no index names one (PROTOCOL.md section 4.10).
+        if via == "p2p" and not self.headers_message_acceptable(hdrs):
+            return "invalid", "headers-message-rejected", None
         for i, hd in enumerate(hdrs):
             try:
                 self.call("submitheader", hd.raw.hex())

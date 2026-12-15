@@ -89,6 +89,9 @@ jobs:
           bitcoind=$(sh .github/fetch-bitcoind.sh "$RUNNER_TEMP/core")
           "$bitcoind" -version | sed -n 1p
           echo "BCS_BITCOIND=$bitcoind" >> "$GITHUB_ENV"
+      # Also runs the live tests that ci.yml skips for want of a bitcoind.
+      - name: Core chain harness tests, against bitcoind
+        run: python3 -m unittest discover -s conformance/recorder
       - name: Build the runner
         run: cargo build --release -p conformance-runner
       - name: Corpus, replayed through bitcoind by the Core chain harness

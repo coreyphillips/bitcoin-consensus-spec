@@ -1,4 +1,5 @@
-"""The request loop of core_chain_harness.py, with a stub in place of bitcoind.
+"""The request loop and headers handling of core_chain_harness.py, with a stub in place of
+bitcoind. The tests marked live run a real bitcoind and are skipped unless BCS_BITCOIND names one.
 
 Run: python3 -m unittest discover -s conformance/recorder
 """
@@ -6,12 +7,20 @@ Run: python3 -m unittest discover -s conformance/recorder
 import io
 import json
 import os
+import struct
 import sys
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import blocklib  # noqa: E402
 import core_chain_harness as harness  # noqa: E402
+
+REGTEST_BITS = 0x207FFFFF
+GENESIS_TIME = 1296688602  # regtest, kernel/chainparams.cpp
+NOW = GENESIS_TIME + 86400
+MAX_FUTURE = 2 * 60 * 60
+REJECTED = {"result": "invalid", "reason": "headers-message-rejected"}
 
 
 class StubNode:
@@ -85,6 +94,187 @@ class RequestIdTest(unittest.TestCase):
     def test_blank_lines_get_no_response(self):
         responses = run([b"", b"  ", b'{"id":1,"op":"chain_reset","network":"regtest"}', b""])
         self.assertEqual([r["id"] for r in responses], [1])
+
+
+def mine(prev, time, pow_ok=True):
+    """A regtest header on `prev` (hex, display order) whose proof of work passes or fails as asked."""
+    for nonce in range(1 << 32):
+        raw = struct.pack("<i32s32sIII", 0x20000000, blocklib.hex_to_hash(prev), bytes(32), time, REGTEST_BITS, nonce)
+        if blocklib.check_proof_of_work(blocklib.sha256d(raw), REGTEST_BITS) == pow_ok:
+            return blocklib.Header(raw)
+    raise AssertionError("no nonce found")
+
+
+def headers_request(hdrs, via="p2p"):
+    return {"op": "chain_process_headers", "headers": [hd.raw.hex() for hd in hdrs], "now": NOW, "via": via}
+
+
+class FakeCore:
+    """The RPCs process_headers and best_header make, over an in-memory header tree whose active
+    chain is `length` blocks of regtest work. submitheader refuses an unknown parent and a time
+    too far ahead as Core does, and records every header it is given."""
+
+    def __init__(self, length=1):
+        self.entries = {}
+        prev = None
+        for height in range(length):
+            h = "%064x" % (height + 1)
+            self.entries[h] = {"prev": prev, "height": height, "work": 2 * (height + 1), "active": True}
+            prev = h
+        self.genesis, self.tip = "%064x" % 1, prev
+        self.now = None
+        self.submitted = []
+
+    def call(self, method, *params):
+        if method == "setmocktime":
+            self.now = params[0]
+            return None
+        if method == "getblockheader":
+            e = self.entries.get(params[0])
+            if e is None:
+                raise harness.RPCError(-5, "Block not found")
+            return {"height": e["height"], "chainwork": "%064x" % e["work"], "bits": "%08x" % REGTEST_BITS,
+                    "confirmations": self.entries[self.tip]["height"] - e["height"] + 1 if e["active"] else -1}
+        if method == "getblockchaininfo":
+            t = self.entries[self.tip]
+            return {"bestblockhash": self.tip, "blocks": t["height"], "chainwork": "%064x" % t["work"],
+                    "headers": max(e["height"] for e in self.entries.values())}
+        if method == "getchaintips":
+            parents = {e["prev"] for e in self.entries.values()}
+            return [{"hash": h, "height": e["height"], "status": "active" if e["active"] else "headers-only"}
+                    for h, e in self.entries.items() if h not in parents]
+        if method == "submitheader":
+            hd = blocklib.Header(bytes.fromhex(params[0]))
+            self.submitted.append(hd.hash_hex())
+            parent = self.entries.get(hd.prev_hex())
+            if parent is None:
+                raise harness.RPCError(-25, "Must submit previous header (%s) first" % hd.prev_hex())
+            if hd.time > self.now + MAX_FUTURE:
+                raise harness.RPCError(-25, "time-too-new, block timestamp too far in the future")
+            self.entries.setdefault(hd.hash_hex(), {"prev": hd.prev_hex(), "height": parent["height"] + 1,
+                                                    "work": parent["work"] + 2, "active": False})
+            return None
+        raise AssertionError("unexpected RPC %s" % method)
+
+
+class HeadersMessageTest(unittest.TestCase):
+    """A via p2p headers message that Core drops as a whole gets one answer and reaches no RPC
+    that stores headers; a message Core processes, and every via rpc request, keep the answer
+    of the header that failed."""
+
+    def harness_on(self, core):
+        node = harness.Node.__new__(harness.Node)
+        node.network, node.mocktime, node.call = "regtest", None, core.call
+        h = harness.Harness()
+        h.node = node
+        return h
+
+    def assert_dropped(self, core, hdrs, best_header):
+        h = self.harness_on(core)
+        before = sorted(core.entries)
+        self.assertEqual(h.handle(headers_request(hdrs)), dict(REJECTED, best_header=best_header))
+        self.assertEqual(core.submitted, [])
+        self.assertEqual(sorted(core.entries), before)
+
+    def test_unknown_parent(self):
+        core = FakeCore()
+        self.assert_dropped(core, [mine("%064x" % 99, NOW)], core.genesis)
+
+    def test_invalid_proof_of_work(self):
+        core = FakeCore()
+        a = mine(core.genesis, NOW)
+        self.assert_dropped(core, [mine(core.genesis, NOW, pow_ok=False)], core.genesis)
+        self.assert_dropped(core, [a, mine(a.hash_hex(), NOW, pow_ok=False)], core.genesis)
+
+    def test_discontinuous(self):
+        core = FakeCore()
+        self.assert_dropped(core, [mine(core.genesis, NOW), mine(core.genesis, NOW + 1)], core.genesis)
+
+    def test_insufficient_work(self):
+        # Tip work 400; the threshold is 144 blocks of work below it, 112, and the message has 6.
+        core = FakeCore(200)
+        a = mine(core.genesis, NOW)
+        self.assert_dropped(core, [a, mine(a.hash_hex(), NOW)], core.tip)
+
+    def test_low_work_message_ending_on_the_active_chain_is_processed(self):
+        core = FakeCore(200)
+        h = self.harness_on(core)
+        known = mine(core.genesis, NOW)
+        core.entries[known.hash_hex()] = dict(core.entries["%064x" % 2])
+        self.assertEqual(h.handle(headers_request([known])), {"result": "accepted", "best_header": core.tip})
+        self.assertEqual(core.submitted, [known.hash_hex()])
+
+    def test_rpc_keeps_the_per_header_answer(self):
+        core = FakeCore()
+        orphan = mine("%064x" % 99, NOW)
+        self.assertEqual(self.harness_on(core).handle(headers_request([orphan], via="rpc")),
+                         {"result": "orphan", "reason": "prev-blk-not-found", "index": 0, "best_header": core.genesis})
+        self.assertEqual(core.submitted, [orphan.hash_hex()])
+
+    def test_accepted_message_keeps_the_per_header_answer(self):
+        core = FakeCore()
+        a = mine(core.genesis, NOW)
+        late = mine(a.hash_hex(), NOW + MAX_FUTURE + 1)
+        self.assertEqual(self.harness_on(core).handle(headers_request([a, late])),
+                         {"result": "temporary", "reason": "time-too-new", "index": 1, "best_header": a.hash_hex()})
+        self.assertEqual(core.submitted, [a.hash_hex(), late.hash_hex()])
+
+    def test_other_via_is_a_bad_request(self):
+        with self.assertRaises(harness.BadRequest):
+            self.harness_on(FakeCore()).handle(dict(headers_request([]), via="headers"))
+
+
+@unittest.skipUnless(os.path.isfile(harness.BITCOIND), "no bitcoind at %s; set BCS_BITCOIND" % harness.BITCOIND)
+class LiveHeadersMessageTest(unittest.TestCase):
+    """The cases of HeadersMessageTest against Bitcoin Core v32.1."""
+
+    def setUp(self):
+        self.h = harness.Harness()
+        self.addCleanup(lambda: self.h.node and self.h.node.stop())
+        self.genesis = self.h.handle({"op": "chain_reset", "network": "regtest"})["genesis"]
+
+    def tips(self):
+        return self.h.handle({"op": "chain_tips"})["tips"]
+
+    def assert_dropped(self, hdrs, best_header):
+        before = self.tips()
+        self.assertEqual(self.h.handle(headers_request(hdrs)), dict(REJECTED, best_header=best_header))
+        for hd in hdrs:
+            self.assertIsNone(self.h.node.header(hd.hash_hex()), "header %s was stored" % hd.hash_hex())
+        self.assertEqual(self.tips(), before)
+
+    def test_dropped_messages(self):
+        a = mine(self.genesis, NOW - 1000)
+        cases = {
+            "unknown parent": [mine("%064x" % 99, NOW - 1000)],
+            "invalid proof of work": [mine(self.genesis, NOW - 1000, pow_ok=False)],
+            "invalid proof of work after a valid header": [a, mine(a.hash_hex(), NOW - 900, pow_ok=False)],
+            "discontinuous": [a, mine(self.genesis, NOW - 900)],
+        }
+        for name, hdrs in cases.items():
+            with self.subTest(name):
+                self.assert_dropped(hdrs, self.genesis)
+
+    def test_insufficient_work(self):
+        self.h.node.set_now(NOW)
+        hashes = self.h.node.call("generatetodescriptor", 150, "raw(51)")
+        a = mine(self.genesis, NOW - 1000)
+        self.assert_dropped([a, mine(a.hash_hex(), NOW - 900)], hashes[-1])
+        # A message whose last header is on the active chain is processed whatever its work.
+        first = blocklib.Header(bytes.fromhex(self.h.node.call("getblockheader", hashes[0], False)))
+        self.assertEqual(self.h.handle(headers_request([first])), {"result": "accepted", "best_header": hashes[-1]})
+
+    def test_rpc_keeps_the_per_header_answer(self):
+        orphan = mine("%064x" % 99, NOW - 1000)
+        self.assertEqual(self.h.handle(headers_request([orphan], via="rpc")),
+                         {"result": "orphan", "reason": "prev-blk-not-found", "index": 0, "best_header": self.genesis})
+
+    def test_accepted_message_keeps_the_per_header_answer(self):
+        a = mine(self.genesis, NOW - 1000)
+        late = mine(a.hash_hex(), NOW + MAX_FUTURE + 1)
+        self.assertEqual(self.h.handle(headers_request([a, late])),
+                         {"result": "temporary", "reason": "time-too-new", "index": 1, "best_header": a.hash_hex()})
+        self.assertIsNone(self.h.node.header(late.hash_hex()))
 
 
 if __name__ == "__main__":
