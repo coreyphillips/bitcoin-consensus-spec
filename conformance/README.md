@@ -210,8 +210,10 @@ request the oracle answered) and `results`: 64 characters, one per flag combinat
 
 CI (`.github/workflows/core.yml`) builds the oracle from a fresh v32.1 clone, runs `derive` and
 fails unless the committed files are byte-identical to the new ones apart from the provenance
-`build` line, which names the machine's compiler and target (`.github/compare-derived.sh`). The
-same workflow replays the corpus through bitcoind with `recorder/core_chain_harness.py`, then sends
+`build` line, which names the machine's compiler and target (`.github/compare-derived.sh`). It
+runs the `custom`, `pow`, `signet` and `params` suites against the same oracle with
+`--fail-on-level2`, so their committed answers, error identifiers included, must be Core's. The same
+workflow replays the corpus through bitcoind with `recorder/core_chain_harness.py`, then sends
 100 random multi-branch scenarios to that harness and to the reference (`tools/multibranch.py`).
 
 ## Flag rules
