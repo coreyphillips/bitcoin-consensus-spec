@@ -1,8 +1,11 @@
 //! Live node mode for the interop suite (conformance/PROTOCOL.md section 5).
 //!
 //! Usage:
-//!   reference-node --network regtest --connect 127.0.0.1:18444 [--stop-at <hash>] [--options <json>]
-//!                  [--datadir <dir>] [--idle <seconds>] [--headers-only]
+//!
+//! ```text
+//! reference-node --network regtest --connect 127.0.0.1:18444 [--stop-at <hash>] [--options <json>]
+//!                [--datadir <dir>] [--idle <seconds>] [--headers-only]
+//! ```
 //!
 //! `--options` takes the network options object of PROTOCOL.md section 4.8. `--datadir` is accepted
 //! and ignored: the reference keeps its state in memory. Tooling, not specification: it parses
@@ -23,14 +26,25 @@ const SYNC_FAILED: i32 = 1;
 const BAD_ARGUMENTS: i32 = 2;
 
 /// Every option but `--headers-only` takes a value.
-const VALUE_OPTIONS: [&str; 6] = ["--network", "--connect", "--stop-at", "--options", "--datadir", "--idle"];
+const VALUE_OPTIONS: [&str; 6] = [
+    "--network",
+    "--connect",
+    "--stop-at",
+    "--options",
+    "--datadir",
+    "--idle",
+];
 
 fn fail(message: &str, state: Option<&ChainState>, status: i32) -> ! {
     let mut line = String::from("{\"event\":\"error\",\"message\":");
     write_json(&Json::Str(message.to_string()), &mut line);
     if let Some(state) = state {
         let tip = state.tip();
-        line.push_str(&format!(",\"tip\":\"{}\",\"height\":{}", hash_to_display(&tip.hash), tip.height));
+        line.push_str(&format!(
+            ",\"tip\":\"{}\",\"height\":{}",
+            hash_to_display(&tip.hash),
+            tip.height
+        ));
     }
     line.push('}');
     println!("{line}");
@@ -44,9 +58,10 @@ fn usage_error(message: &str) -> ! {
 
 /// The value of each option given, and whether `--headers-only` is.
 fn parse_arguments() -> (BTreeMap<&'static str, String>, bool) {
-    let mut args = std::env::args_os()
-        .skip(1)
-        .map(|a| a.into_string().unwrap_or_else(|a| usage_error(&format!("argument {a:?} is not UTF-8"))));
+    let mut args = std::env::args_os().skip(1).map(|a| {
+        a.into_string()
+            .unwrap_or_else(|a| usage_error(&format!("argument {a:?} is not UTF-8")))
+    });
     let mut values = BTreeMap::new();
     let mut headers_only = false;
     while let Some(arg) = args.next() {
@@ -72,22 +87,32 @@ fn parse_arguments() -> (BTreeMap<&'static str, String>, bool) {
 fn main() {
     let (args, headers_only) = parse_arguments();
     let get = |name: &str| args.get(name).map(String::as_str);
-    let network = parse_network(get("--network").unwrap_or("regtest")).unwrap_or_else(|e| usage_error(&e));
+    let network =
+        parse_network(get("--network").unwrap_or("regtest")).unwrap_or_else(|e| usage_error(&e));
     let options = match get("--options") {
         None => NetworkOptions::default(),
         Some(text) => {
-            let value = parse_json(text).unwrap_or_else(|e| usage_error(&format!("--options: {e}")));
-            parse_network_options(Some(&value)).unwrap_or_else(|e| usage_error(&format!("--options: {e}")))
+            let value =
+                parse_json(text).unwrap_or_else(|e| usage_error(&format!("--options: {e}")));
+            parse_network_options(Some(&value))
+                .unwrap_or_else(|e| usage_error(&format!("--options: {e}")))
         }
     };
     let peer = get("--connect").unwrap_or_else(|| usage_error("--connect host:port is required"));
-    let stop_at = get("--stop-at").map(|h| hash_from_display(h).unwrap_or_else(|| usage_error("--stop-at must be a block hash")));
+    let stop_at = get("--stop-at").map(|h| {
+        hash_from_display(h).unwrap_or_else(|| usage_error("--stop-at must be a block hash"))
+    });
     let idle: u64 = match get("--idle") {
         None => 30,
-        Some(text) => text.parse().unwrap_or_else(|_| usage_error(&format!("--idle must be a whole number of seconds, not {text}"))),
+        Some(text) => text.parse().unwrap_or_else(|_| {
+            usage_error(&format!(
+                "--idle must be a whole number of seconds, not {text}"
+            ))
+        }),
     };
 
-    let params = network_params(network, &options).unwrap_or_else(|e| usage_error(&format!("--options: {e}")));
+    let params = network_params(network, &options)
+        .unwrap_or_else(|e| usage_error(&format!("--options: {e}")));
     let mut state = ChainState::new(params);
     let result = sync_from_peer(&mut state, peer, stop_at, idle, !headers_only);
     if let Err(error) = &result {

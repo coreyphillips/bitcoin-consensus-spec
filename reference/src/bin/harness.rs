@@ -19,7 +19,8 @@ type Fields = BTreeMap<String, Json>;
 struct BadRequest(String);
 
 fn field<'a>(req: &'a Fields, name: &str) -> Result<&'a Json, BadRequest> {
-    req.get(name).ok_or_else(|| BadRequest(format!("missing field {name}")))
+    req.get(name)
+        .ok_or_else(|| BadRequest(format!("missing field {name}")))
 }
 
 fn get_str<'a>(req: &'a Fields, name: &str) -> Result<&'a str, BadRequest> {
@@ -38,7 +39,8 @@ fn lowercase_hex(text: &str) -> Option<Vec<u8>> {
 }
 
 fn get_hex(req: &Fields, name: &str) -> Result<Vec<u8>, BadRequest> {
-    lowercase_hex(get_str(req, name)?).ok_or_else(|| BadRequest(format!("{name} is not lowercase hex")))
+    lowercase_hex(get_str(req, name)?)
+        .ok_or_else(|| BadRequest(format!("{name} is not lowercase hex")))
 }
 
 fn get_int(req: &Fields, name: &str) -> Result<i128, BadRequest> {
@@ -49,11 +51,13 @@ fn get_int(req: &Fields, name: &str) -> Result<i128, BadRequest> {
 }
 
 fn get_u32(req: &Fields, name: &str) -> Result<u32, BadRequest> {
-    u32::try_from(get_int(req, name)?).map_err(|_| BadRequest(format!("{name} must be an unsigned 32-bit integer")))
+    u32::try_from(get_int(req, name)?)
+        .map_err(|_| BadRequest(format!("{name} must be an unsigned 32-bit integer")))
 }
 
 fn get_i64(req: &Fields, name: &str) -> Result<i64, BadRequest> {
-    i64::try_from(get_int(req, name)?).map_err(|_| BadRequest(format!("{name} must be a signed 64-bit integer")))
+    i64::try_from(get_int(req, name)?)
+        .map_err(|_| BadRequest(format!("{name} must be a signed 64-bit integer")))
 }
 
 /// An input index; range against the transaction is checked by the caller.
@@ -84,7 +88,9 @@ fn get_requested(req: &Fields) -> Result<bool, BadRequest> {
 
 fn get_consensus(req: &Fields) -> Result<ConsensusParams, BadRequest> {
     let network = parse_network(get_str(req, "network")?).map_err(BadRequest)?;
-    Ok(network_params(network, &NetworkOptions::default()).map_err(BadRequest)?.consensus)
+    Ok(network_params(network, &NetworkOptions::default())
+        .map_err(BadRequest)?
+        .consensus)
 }
 
 /// The `chain` runs of `pow_next_work`, expanded to headers. Fields other than `time` and `bits`
@@ -109,8 +115,16 @@ fn get_pow_chain(req: &Fields) -> Result<Vec<BlockHeader>, BadRequest> {
             return Err(BadRequest("chain must hold 1 to 100000 headers".into()));
         }
         for i in 0..count {
-            let time = u32::try_from(time + i * step).map_err(|_| BadRequest("chain time out of range".into()))?;
-            headers.push(BlockHeader { version: 0, prev_block: [0; 32], merkle_root: [0; 32], time, bits, nonce: 0 });
+            let time = u32::try_from(time + i * step)
+                .map_err(|_| BadRequest("chain time out of range".into()))?;
+            headers.push(BlockHeader {
+                version: 0,
+                prev_block: [0; 32],
+                merkle_root: [0; 32],
+                time,
+                bits,
+                nonce: 0,
+            });
         }
     }
     Ok(headers)
@@ -119,14 +133,17 @@ fn get_pow_chain(req: &Fields) -> Result<Vec<BlockHeader>, BadRequest> {
 fn opt_hex(req: &Fields, name: &str) -> Result<Option<Vec<u8>>, BadRequest> {
     match req.get(name) {
         None | Some(Json::Null) => Ok(None),
-        Some(Json::Str(s)) => lowercase_hex(s).map(Some).ok_or_else(|| BadRequest(format!("{name} is not lowercase hex"))),
+        Some(Json::Str(s)) => lowercase_hex(s)
+            .map(Some)
+            .ok_or_else(|| BadRequest(format!("{name} is not lowercase hex"))),
         _ => Err(BadRequest(format!("{name} must be a hex string"))),
     }
 }
 
 fn get_tx(req: &Fields, name: &str) -> Result<Transaction, BadRequest> {
     let bytes = get_hex(req, name)?;
-    deserialize_transaction(&bytes).map_err(|e| BadRequest(format!("{name} does not decode: {}", e.0)))
+    deserialize_transaction(&bytes)
+        .map_err(|e| BadRequest(format!("{name} does not decode: {}", e.0)))
 }
 
 fn get_spent_outputs(req: &Fields) -> Result<Vec<TxOut>, BadRequest> {
@@ -142,7 +159,10 @@ fn get_spent_outputs(req: &Fields) -> Result<Vec<TxOut>, BadRequest> {
         };
         let value = get_i64(obj, "amount")?;
         let script_pubkey = get_hex(obj, "script_pubkey")?;
-        out.push(TxOut { value, script_pubkey });
+        out.push(TxOut {
+            value,
+            script_pubkey,
+        });
     }
     Ok(out)
 }
@@ -183,7 +203,8 @@ fn get_array<'a>(req: &'a Fields, name: &str) -> Result<Vec<&'a Fields>, BadRequ
 }
 
 fn get_hash(req: &Fields, name: &str) -> Result<Hash256, BadRequest> {
-    hash_from_display(get_str(req, name)?).ok_or_else(|| BadRequest(format!("{name} is not a 32-byte hash")))
+    hash_from_display(get_str(req, name)?)
+        .ok_or_else(|| BadRequest(format!("{name} is not a 32-byte hash")))
 }
 
 /// The block entry and the chain `block_connect` describes. The ancestors are linked to each other
@@ -196,18 +217,32 @@ fn get_connect_chain(req: &Fields, block: &Block) -> Result<(BlockEntry, BlockTr
         .ok_or_else(|| BadRequest("height must be from 1 to 2^31 - 1".into()))?;
     let mut ancestors = Vec::new();
     for item in get_array(req, "ancestors")? {
-        let h = i32::try_from(get_int(item, "height")?).map_err(|_| BadRequest("ancestor height out of range".into()))?;
-        let mtp = i64::try_from(get_int(item, "median_time_past")?).map_err(|_| BadRequest("median_time_past out of range".into()))?;
+        let h = i32::try_from(get_int(item, "height")?)
+            .map_err(|_| BadRequest("ancestor height out of range".into()))?;
+        let mtp = i64::try_from(get_int(item, "median_time_past")?)
+            .map_err(|_| BadRequest("median_time_past out of range".into()))?;
         ancestors.push((h, get_hash(item, "hash")?, mtp));
     }
     ancestors.sort_by_key(|a| std::cmp::Reverse(a.0));
     if ancestors.first().map(|a| (a.0, a.1)) != Some((height - 1, block.header.prev_block)) {
-        return Err(BadRequest("ancestors must include the parent, at height - 1 with the hash the header names".into()));
+        return Err(BadRequest(
+            "ancestors must include the parent, at height - 1 with the hash the header names"
+                .into(),
+        ));
     }
     if ancestors.windows(2).any(|w| w[0].0 == w[1].0) || ancestors.last().is_some_and(|a| a.0 < 0) {
-        return Err(BadRequest("ancestor heights must be distinct and not negative".into()));
+        return Err(BadRequest(
+            "ancestor heights must be distinct and not negative".into(),
+        ));
     }
-    let blank = BlockHeader { version: 0, prev_block: ZERO_HASH, merkle_root: ZERO_HASH, time: 0, bits: 0, nonce: 0 };
+    let blank = BlockHeader {
+        version: 0,
+        prev_block: ZERO_HASH,
+        merkle_root: ZERO_HASH,
+        time: 0,
+        bits: 0,
+        nonce: 0,
+    };
     let entry = |hash, header, height, parent, median_time_past| BlockEntry {
         hash,
         header,
@@ -222,13 +257,28 @@ fn get_connect_chain(req: &Fields, block: &Block) -> Result<(BlockEntry, BlockTr
         connected_once: false,
         header_order: 0,
     };
-    let this = entry(block.hash(), block.header, height, Some(block.header.prev_block), 0);
-    let mut tree = BlockTree { entries: std::collections::HashMap::new(), active: Vec::new() };
+    let this = entry(
+        block.hash(),
+        block.header,
+        height,
+        Some(block.header.prev_block),
+        0,
+    );
+    let mut tree = BlockTree {
+        entries: std::collections::HashMap::new(),
+        active: Vec::new(),
+    };
     tree.entries.insert(this.hash, this.clone());
     for (i, (h, hash, mtp)) in ancestors.iter().enumerate() {
         let parent = ancestors.get(i + 1).map(|a| a.1);
-        if tree.entries.insert(*hash, entry(*hash, blank, *h, parent, *mtp)).is_some() {
-            return Err(BadRequest("the block and its ancestors must have distinct hashes".into()));
+        if tree
+            .entries
+            .insert(*hash, entry(*hash, blank, *h, parent, *mtp))
+            .is_some()
+        {
+            return Err(BadRequest(
+                "the block and its ancestors must have distinct hashes".into(),
+            ));
         }
     }
     Ok((this, tree))
@@ -237,14 +287,31 @@ fn get_connect_chain(req: &Fields, block: &Block) -> Result<(BlockEntry, BlockTr
 fn get_coins(req: &Fields) -> Result<UtxoSet, BadRequest> {
     let mut utxo = UtxoSet::new();
     for item in get_array(req, "coins")? {
-        let outpoint = OutPoint { txid: get_hash(item, "txid")?, vout: get_u32(item, "vout")? };
-        let height = i32::try_from(get_int(item, "height")?).map_err(|_| BadRequest("coin height out of range".into()))?;
+        let outpoint = OutPoint {
+            txid: get_hash(item, "txid")?,
+            vout: get_u32(item, "vout")?,
+        };
+        let height = i32::try_from(get_int(item, "height")?)
+            .map_err(|_| BadRequest("coin height out of range".into()))?;
         let is_coinbase = match field(item, "coinbase")? {
             Json::Bool(b) => *b,
             _ => return Err(BadRequest("coinbase must be a boolean".into())),
         };
-        let output = TxOut { value: get_i64(item, "amount")?, script_pubkey: get_hex(item, "script_pubkey")? };
-        if utxo.insert(outpoint, Coin { output, height, is_coinbase }).is_some() {
+        let output = TxOut {
+            value: get_i64(item, "amount")?,
+            script_pubkey: get_hex(item, "script_pubkey")?,
+        };
+        if utxo
+            .insert(
+                outpoint,
+                Coin {
+                    output,
+                    height,
+                    is_coinbase,
+                },
+            )
+            .is_some()
+        {
             return Err(BadRequest("coins must have distinct outpoints".into()));
         }
     }
@@ -281,13 +348,20 @@ const OPS: &[&str] = &[
     "utxo_hash",
 ];
 
-fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Option<Fields>, BadRequest> {
+fn handle(
+    op: &str,
+    req: &Fields,
+    chain: &mut Option<ChainState>,
+) -> Result<Option<Fields>, BadRequest> {
     let result = match op {
         "info" => obj(vec![
             ("name", Json::Str("bitcoin-consensus-spec reference".into())),
             ("version", Json::Str(env!("CARGO_PKG_VERSION").into())),
             ("spec_version", Json::Str(SPEC_VERSION.into())),
-            ("ops", Json::Arr(OPS.iter().map(|s| Json::Str(s.to_string())).collect())),
+            (
+                "ops",
+                Json::Arr(OPS.iter().map(|s| Json::Str(s.to_string())).collect()),
+            ),
         ]),
         "script_verify" => {
             let tx = get_tx(req, "tx")?;
@@ -295,21 +369,35 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
             let spent = get_spent_outputs(req)?;
             let flags = get_flags(req)?;
             if index >= tx.inputs.len() || spent.len() != tx.inputs.len() {
-                return Err(BadRequest("index or spent_outputs do not match the transaction".into()));
+                return Err(BadRequest(
+                    "index or spent_outputs do not match the transaction".into(),
+                ));
             }
             let pre = PrecomputedTx::new(&tx, &spent);
             match verify_input(&tx, index, &spent, &pre, flags) {
-                Ok(()) => obj(vec![("valid", Json::Bool(true)), ("script_error", Json::Str("OK".into()))]),
-                Err(e) => obj(vec![("valid", Json::Bool(false)), ("script_error", Json::Str(e.name().into()))]),
+                Ok(()) => obj(vec![
+                    ("valid", Json::Bool(true)),
+                    ("script_error", Json::Str("OK".into())),
+                ]),
+                Err(e) => obj(vec![
+                    ("valid", Json::Bool(false)),
+                    ("script_error", Json::Str(e.name().into())),
+                ]),
             }
         }
         "tx_check" => {
             let bytes = get_hex(req, "tx")?;
             match deserialize_transaction(&bytes) {
-                Err(_) => obj(vec![("valid", Json::Bool(false)), ("reason", Json::Str("tx-decode".into()))]),
+                Err(_) => obj(vec![
+                    ("valid", Json::Bool(false)),
+                    ("reason", Json::Str("tx-decode".into())),
+                ]),
                 Ok(tx) => match check_transaction(&tx) {
                     Ok(()) => obj(vec![("valid", Json::Bool(true))]),
-                    Err(reason) => obj(vec![("valid", Json::Bool(false)), ("reason", Json::Str(reason.into()))]),
+                    Err(reason) => obj(vec![
+                        ("valid", Json::Bool(false)),
+                        ("reason", Json::Str(reason.into())),
+                    ]),
                 },
             }
         }
@@ -319,14 +407,24 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
             let index = get_index(req)?;
             let hash_type = get_int(req, "hash_type")?;
             if hash_type < i32::MIN as i128 || hash_type > i32::MAX as i128 {
-                return Err(BadRequest("hash_type must be a signed 32-bit integer".into()));
+                return Err(BadRequest(
+                    "hash_type must be a signed 32-bit integer".into(),
+                ));
             }
             let hash_type = hash_type as i32;
             if index >= tx.inputs.len() {
                 return Err(BadRequest("index out of range".into()));
             }
             let pre = PrecomputedTx::new(&tx, &[]);
-            let hash = signature_hash(&script_code, &tx, index, hash_type, 0, SigVersion::Base, &pre);
+            let hash = signature_hash(
+                &script_code,
+                &tx,
+                index,
+                hash_type,
+                0,
+                SigVersion::Base,
+                &pre,
+            );
             obj(vec![("sighash", Json::Str(hex_encode(&hash)))])
         }
         "sighash_taproot" => {
@@ -334,7 +432,10 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
             let index = get_index(req)?;
             let spent = get_spent_outputs(req)?;
             let hash_type = get_int(req, "hash_type")?;
-            if index >= tx.inputs.len() || spent.len() != tx.inputs.len() || !(0..=255).contains(&hash_type) {
+            if index >= tx.inputs.len()
+                || spent.len() != tx.inputs.len()
+                || !(0..=255).contains(&hash_type)
+            {
                 return Err(BadRequest("bad index, spent_outputs or hash_type".into()));
             }
             let mut execdata = ExecData {
@@ -358,12 +459,29 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
             }
             match req.get("codesep_pos") {
                 None | Some(Json::Null) => {}
-                Some(Json::Int(pos)) if (0..=u32::MAX as i128).contains(pos) => execdata.codeseparator_pos = *pos as u32,
-                _ => return Err(BadRequest("codesep_pos must be an unsigned 32-bit integer".into())),
+                Some(Json::Int(pos)) if (0..=u32::MAX as i128).contains(pos) => {
+                    execdata.codeseparator_pos = *pos as u32
+                }
+                _ => {
+                    return Err(BadRequest(
+                        "codesep_pos must be an unsigned 32-bit integer".into(),
+                    ))
+                }
             }
             let pre = PrecomputedTx::new(&tx, &spent);
-            match signature_hash_schnorr(&execdata, &tx, index, hash_type as u8, sigversion, &spent, &pre) {
-                Some(hash) => obj(vec![("valid", Json::Bool(true)), ("sighash", Json::Str(hex_encode(&hash)))]),
+            match signature_hash_schnorr(
+                &execdata,
+                &tx,
+                index,
+                hash_type as u8,
+                sigversion,
+                &spent,
+                &pre,
+            ) {
+                Some(hash) => obj(vec![
+                    ("valid", Json::Bool(true)),
+                    ("sighash", Json::Str(hex_encode(&hash))),
+                ]),
                 None => obj(vec![("valid", Json::Bool(false))]),
             }
         }
@@ -385,9 +503,14 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
             let msg = get_hex(req, "msg")?;
             let sig = get_hex(req, "sig")?;
             if pubkey.len() != 32 || sig.len() != 64 {
-                return Err(BadRequest("pubkey must be 32 bytes and sig 64 bytes".into()));
+                return Err(BadRequest(
+                    "pubkey must be 32 bytes and sig 64 bytes".into(),
+                ));
             }
-            obj(vec![("valid", Json::Bool(schnorr_verify(&pubkey, &msg, &sig)))])
+            obj(vec![(
+                "valid",
+                Json::Bool(schnorr_verify(&pubkey, &msg, &sig)),
+            )])
         }
         "pow_compact" => {
             let bits = get_u32(req, "bits")?;
@@ -397,7 +520,10 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                 ("negative", Json::Bool(negative)),
                 ("overflow", Json::Bool(overflow)),
                 ("compact", Json::Int(target_to_compact(target) as i128)),
-                ("work", Json::Str(hex_encode(&block_proof(bits).to_be_bytes()))),
+                (
+                    "work",
+                    Json::Str(hex_encode(&block_proof(bits).to_be_bytes())),
+                ),
             ])
         }
         "pow_check" => {
@@ -407,7 +533,10 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                 .and_then(|b| hash_from_display(&hex_encode(&b)))
                 .ok_or_else(|| BadRequest("hash must be 32 bytes".into()))?;
             let bits = get_u32(req, "bits")?;
-            obj(vec![("valid", Json::Bool(check_proof_of_work(&hash, bits, consensus.pow_limit)))])
+            obj(vec![(
+                "valid",
+                Json::Bool(check_proof_of_work(&hash, bits, consensus.pow_limit)),
+            )])
         }
         "pow_next_work" => {
             let consensus = get_consensus(req)?;
@@ -415,13 +544,16 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
             let time = get_u32(req, "time")?;
             let headers = get_pow_chain(req)?;
             let interval = consensus.difficulty_adjustment_interval() as i128;
-            if !(0..=i32::MAX as i128).contains(&parent_height) || headers.len() as i128 != parent_height % interval + 1 {
+            if !(0..=i32::MAX as i128).contains(&parent_height)
+                || headers.len() as i128 != parent_height % interval + 1
+            {
                 return Err(BadRequest("chain must run from the first block of the parent's difficulty period to the parent".into()));
             }
             let first = parent_height as i32 - (headers.len() as i32 - 1);
             let ancestor = |h: i32| headers[(h - first) as usize];
             let parent = headers[headers.len() - 1];
-            let bits = next_work_required(&consensus, parent_height as i32, &parent, &ancestor, time);
+            let bits =
+                next_work_required(&consensus, parent_height as i32, &parent, &ancestor, time);
             obj(vec![("bits", Json::Int(bits as i128))])
         }
         "network_params" => {
@@ -430,8 +562,11 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
             let c = &params.consensus;
             let hash = |h: &Hash256| Json::Str(hash_to_display(h));
             let int = |n: i64| Json::Int(n as i128);
-            let mut exceptions: Vec<(String, ScriptFlags)> =
-                c.script_flag_exceptions.iter().map(|(h, f)| (hash_to_display(h), *f)).collect();
+            let mut exceptions: Vec<(String, ScriptFlags)> = c
+                .script_flag_exceptions
+                .iter()
+                .map(|(h, f)| (hash_to_display(h), *f))
+                .collect();
             exceptions.sort();
             let exceptions = exceptions
                 .into_iter()
@@ -446,21 +581,35 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                 .collect();
             obj(vec![
                 ("genesis_hash", hash(&c.genesis_hash)),
-                ("subsidy_halving_interval", int(c.subsidy_halving_interval.into())),
+                (
+                    "subsidy_halving_interval",
+                    int(c.subsidy_halving_interval.into()),
+                ),
                 ("bip34_height", int(c.bip34_height.into())),
                 ("bip34_hash", hash(&c.bip34_hash)),
                 ("bip65_height", int(c.bip65_height.into())),
                 ("bip66_height", int(c.bip66_height.into())),
                 ("csv_height", int(c.csv_height.into())),
                 ("segwit_height", int(c.segwit_height.into())),
-                ("pow_limit", Json::Str(hex_encode(&c.pow_limit.to_be_bytes()))),
+                (
+                    "pow_limit",
+                    Json::Str(hex_encode(&c.pow_limit.to_be_bytes())),
+                ),
                 ("pow_target_timespan", int(c.pow_target_timespan)),
                 ("pow_target_spacing", int(c.pow_target_spacing)),
-                ("pow_allow_min_difficulty_blocks", Json::Bool(c.pow_allow_min_difficulty_blocks)),
+                (
+                    "pow_allow_min_difficulty_blocks",
+                    Json::Bool(c.pow_allow_min_difficulty_blocks),
+                ),
                 ("pow_no_retargeting", Json::Bool(c.pow_no_retargeting)),
                 ("enforce_bip94", Json::Bool(c.enforce_bip94)),
                 ("script_flag_exceptions", Json::Arr(exceptions)),
-                ("signet_challenge", c.signet_challenge.as_ref().map_or(Json::Null, |s| Json::Str(hex_encode(s)))),
+                (
+                    "signet_challenge",
+                    c.signet_challenge
+                        .as_ref()
+                        .map_or(Json::Null, |s| Json::Str(hex_encode(s))),
+                ),
                 ("message_start", Json::Str(hex_encode(&params.magic))),
                 ("default_port", int(params.default_port.into())),
             ])
@@ -474,13 +623,22 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
             }
             let (entry, tree) = get_connect_chain(req, &block)?;
             // Without it connect_block enforces BIP30, so a fixture error would read as a verdict.
-            if entry.height > consensus.bip34_height && tree.ancestor(&block.header.prev_block, consensus.bip34_height).is_none() {
-                return Err(BadRequest("ancestors must include the block at the BIP34 height".into()));
+            if entry.height > consensus.bip34_height
+                && tree
+                    .ancestor(&block.header.prev_block, consensus.bip34_height)
+                    .is_none()
+            {
+                return Err(BadRequest(
+                    "ancestors must include the block at the BIP34 height".into(),
+                ));
             }
             let utxo = get_coins(req)?;
             match connect_block(&block, &entry, &tree, &utxo, &consensus) {
                 Ok(_) => obj(vec![("valid", Json::Bool(true))]),
-                Err(f) => obj(vec![("valid", Json::Bool(false)), ("reason", Json::Str(f.reason))]),
+                Err(f) => obj(vec![
+                    ("valid", Json::Bool(false)),
+                    ("reason", Json::Str(f.reason)),
+                ]),
             }
         }
         "signet_check" => {
@@ -495,14 +653,25 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                 for _ in 0..count {
                     transactions.push(read_transaction(&mut reader)?);
                 }
-                Ok(Block { header, transactions })
+                Ok(Block {
+                    header,
+                    transactions,
+                })
             })()
             .ok()
             .filter(|_| reader.remaining() == 0)
             .ok_or_else(|| BadRequest("block does not deserialize or has trailing bytes".into()))?;
-            let options = NetworkOptions { signet_challenge: Some(get_hex(req, "challenge")?), ..NetworkOptions::default() };
-            let consensus = network_params(Network::Signet, &options).map_err(BadRequest)?.consensus;
-            obj(vec![("valid", Json::Bool(check_signet_block_solution(&block, &consensus)))])
+            let options = NetworkOptions {
+                signet_challenge: Some(get_hex(req, "challenge")?),
+                ..NetworkOptions::default()
+            };
+            let consensus = network_params(Network::Signet, &options)
+                .map_err(BadRequest)?
+                .consensus;
+            obj(vec![(
+                "valid",
+                Json::Bool(check_signet_block_solution(&block, &consensus)),
+            )])
         }
         "chain_reset" => {
             let network = parse_network(get_str(req, "network")?).map_err(BadRequest)?;
@@ -512,8 +681,15 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
             *chain = Some(ChainState::new(params));
             obj(vec![("genesis", Json::Str(genesis))])
         }
-        "chain_process_block" | "chain_process_headers" | "chain_invalidate" | "chain_tip" | "chain_tips" | "utxo_hash" => {
-            let state = chain.as_mut().ok_or_else(|| BadRequest("chain_reset first".into()))?;
+        "chain_process_block"
+        | "chain_process_headers"
+        | "chain_invalidate"
+        | "chain_tip"
+        | "chain_tips"
+        | "utxo_hash" => {
+            let state = chain
+                .as_mut()
+                .ok_or_else(|| BadRequest("chain_reset first".into()))?;
             match op {
                 "chain_process_block" => {
                     let bytes = get_hex(req, "block")?;
@@ -523,9 +699,14 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                     let (result, reason) = match deserialize_block(&bytes) {
                         Err(e) => ("mutated", e.0.to_string()),
                         Ok(block) => {
-                            let parent_height = state.tree.get(&block.header.prev_block).map(|p| p.height);
-                            let segwit = parent_height.map(|h| h + 1 >= state.params.consensus.segwit_height);
-                            if via_p2p && segwit.is_some() && is_block_mutated(&block, segwit.unwrap()) {
+                            let parent_height =
+                                state.tree.get(&block.header.prev_block).map(|p| p.height);
+                            let segwit = parent_height
+                                .map(|h| h + 1 >= state.params.consensus.segwit_height);
+                            if via_p2p
+                                && segwit.is_some()
+                                && is_block_mutated(&block, segwit.unwrap())
+                            {
                                 ("mutated", "block-mutated".to_string())
                             } else if via_p2p && !p2p_block_work_acceptable(state, &block.header) {
                                 let failure = p2p_low_work_failure(state, &block, now);
@@ -538,15 +719,26 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                                     failure.reason,
                                 )
                             } else {
-                                let had_data = state.tree.get(&block.hash()).is_some_and(|e| e.block.is_some());
+                                let had_data = state
+                                    .tree
+                                    .get(&block.hash())
+                                    .is_some_and(|e| e.block.is_some());
                                 let hash = block.hash();
                                 match state.process_block(block, now, requested) {
-                                    BlockOutcome::Accepted if !had_data && state.tree.get(&hash).is_some_and(|e| e.block.is_none()) => {
+                                    BlockOutcome::Accepted
+                                        if !had_data
+                                            && state
+                                                .tree
+                                                .get(&hash)
+                                                .is_some_and(|e| e.block.is_none()) =>
+                                    {
                                         ("accepted", "unrequested-header-only".to_string())
                                     }
                                     BlockOutcome::Accepted => ("accepted", String::new()),
                                     BlockOutcome::Duplicate => ("duplicate", String::new()),
-                                    BlockOutcome::Orphan => ("orphan", "prev-blk-not-found".to_string()),
+                                    BlockOutcome::Orphan => {
+                                        ("orphan", "prev-blk-not-found".to_string())
+                                    }
                                     BlockOutcome::Rejected(f) => (
                                         match f.kind {
                                             FailureKind::Invalid => "invalid",
@@ -580,20 +772,27 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                     let mut headers = Vec::new();
                     for item in &items {
                         let bytes = match item {
-                            Json::Str(h) => lowercase_hex(h).ok_or_else(|| BadRequest("header is not lowercase hex".into()))?,
+                            Json::Str(h) => lowercase_hex(h)
+                                .ok_or_else(|| BadRequest("header is not lowercase hex".into()))?,
                             _ => return Err(BadRequest("header must be hex".into())),
                         };
                         if bytes.len() != 80 {
                             return Err(BadRequest("header must be 80 bytes".into()));
                         }
-                        headers.push(read_block_header(&mut Reader::new(&bytes)).map_err(|_| BadRequest("bad header".into()))?);
+                        headers.push(
+                            read_block_header(&mut Reader::new(&bytes))
+                                .map_err(|_| BadRequest("bad header".into()))?,
+                        );
                     }
                     if via_p2p && !headers_message_acceptable(state, &headers) {
                         let mut fields = obj(vec![
                             ("result", Json::Str("invalid".into())),
                             ("reason", Json::Str("headers-message-rejected".into())),
                         ]);
-                        fields.insert("best_header".into(), Json::Str(hash_to_display(&state.best_header().hash)));
+                        fields.insert(
+                            "best_header".into(),
+                            Json::Str(hash_to_display(&state.best_header().hash)),
+                        );
                         return Ok(Some(fields));
                     }
                     let mut fields = match state.process_headers(&headers, now) {
@@ -604,12 +803,25 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                             ("index", Json::Int(index as i128)),
                         ]),
                         Err((index, HeaderError::Failed(f))) => obj(vec![
-                            ("result", Json::Str(if f.kind == FailureKind::Temporary { "temporary" } else { "invalid" }.into())),
+                            (
+                                "result",
+                                Json::Str(
+                                    if f.kind == FailureKind::Temporary {
+                                        "temporary"
+                                    } else {
+                                        "invalid"
+                                    }
+                                    .into(),
+                                ),
+                            ),
                             ("reason", Json::Str(f.reason)),
                             ("index", Json::Int(index as i128)),
                         ]),
                     };
-                    fields.insert("best_header".into(), Json::Str(hash_to_display(&state.best_header().hash)));
+                    fields.insert(
+                        "best_header".into(),
+                        Json::Str(hash_to_display(&state.best_header().hash)),
+                    );
                     fields
                 }
                 "chain_invalidate" => {
@@ -620,14 +832,20 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
                     }
                     state.invalidate_block(&hash);
                     let tip = state.tip();
-                    obj(vec![("tip", Json::Str(hash_to_display(&tip.hash))), ("height", Json::Int(tip.height as i128))])
+                    obj(vec![
+                        ("tip", Json::Str(hash_to_display(&tip.hash))),
+                        ("height", Json::Int(tip.height as i128)),
+                    ])
                 }
                 "chain_tip" => {
                     let tip = state.tip();
                     obj(vec![
                         ("tip", Json::Str(hash_to_display(&tip.hash))),
                         ("height", Json::Int(tip.height as i128)),
-                        ("chainwork", Json::Str(hex_encode(&tip.chain_work.to_be_bytes()))),
+                        (
+                            "chainwork",
+                            Json::Str(hex_encode(&tip.chain_work.to_be_bytes())),
+                        ),
                     ])
                 }
                 "chain_tips" => {
@@ -660,10 +878,25 @@ fn handle(op: &str, req: &Fields, chain: &mut Option<ChainState>) -> Result<Opti
 
 /// The response to one request line.
 fn respond(line: &[u8], chain: &mut Option<ChainState>) -> Fields {
-    let req = match std::str::from_utf8(line).map_err(|_| "not UTF-8".to_string()).and_then(parse_json) {
+    let req = match std::str::from_utf8(line)
+        .map_err(|_| "not UTF-8".to_string())
+        .and_then(parse_json)
+    {
         Ok(Json::Obj(req)) => req,
-        Ok(_) => return failure(Json::Null, "bad_request", "request is not a JSON object".into()),
-        Err(e) => return failure(Json::Null, "bad_request", format!("request is not a JSON object: {e}")),
+        Ok(_) => {
+            return failure(
+                Json::Null,
+                "bad_request",
+                "request is not a JSON object".into(),
+            )
+        }
+        Err(e) => {
+            return failure(
+                Json::Null,
+                "bad_request",
+                format!("request is not a JSON object: {e}"),
+            )
+        }
     };
     // Checked before anything runs, so that a request without a usable id cannot change the chain.
     let id = match get_i64(&req, "id") {
@@ -680,14 +913,23 @@ fn respond(line: &[u8], chain: &mut Option<ChainState>) -> Fields {
             response.extend(fields);
             response
         }
-        Ok(Ok(None)) => failure(id, "unsupported_op", format!("operation {op} is not supported")),
+        Ok(Ok(None)) => failure(
+            id,
+            "unsupported_op",
+            format!("operation {op} is not supported"),
+        ),
         Ok(Err(BadRequest(message))) => failure(id, "bad_request", message),
         Err(_) => failure(id, "internal", "panic in reference".into()),
     }
 }
 
 fn failure(id: Json, error: &str, message: String) -> Fields {
-    obj(vec![("id", id), ("ok", Json::Bool(false)), ("error", Json::Str(error.into())), ("message", Json::Str(message))])
+    obj(vec![
+        ("id", id),
+        ("ok", Json::Bool(false)),
+        ("error", Json::Str(error.into())),
+        ("message", Json::Str(message)),
+    ])
 }
 
 fn main() {
