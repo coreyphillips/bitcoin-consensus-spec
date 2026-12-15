@@ -1,6 +1,8 @@
 //! The `corpus` suite: replays the block scenarios of conformance/CORPUS.md.
 //!
-//! Each `*.jsonl.gz` file is replayed exactly as CORPUS.md section 4 says:
+//! A file whose first event is not a `reset` is refused before anything is sent: a harness replays
+//! many files in turn, and a check reached before the file's own reset would read the chain of the
+//! one before it. Each other `*.jsonl.gz` file is replayed exactly as CORPUS.md section 4 says:
 //!
 //! - `reset` becomes `chain_reset` (the returned genesis must equal the event's `genesis`);
 //! - `block`, `headers` and `invalidate` become `chain_process_block` (with `now`, `via` and
@@ -19,12 +21,14 @@
 //! Level 0 at normative checks is required, and so is level 1 with `--fail-on-tips`. Non-normative
 //! level 0 checks, level 1 without that flag and level 2 are reported separately. A harness error
 //! (`ok: false`, a crash) or a corrupt file is a failure. A file's replay stops after more than
-//! `MAX_ERRORS` errors, and each check it leaves fails at every level it carries, as a failed call
-//! would. `--known-failures` names a level 0 failure as `<file> check <n>`, a tip set that differs
-//! as `<file> check <n> tips` and a file's errors as `<file> errors from event <n>`, `<n>` being
-//! the event whose replay recorded the first one. No entry waives the errors of a file with a
-//! defect: the file or a block sidecar cannot be read, or an event cannot be replayed as it stands.
-//! The events a stopped replay leaves are still read for defects, though not sent.
+//! `MAX_ERRORS` errors, or after a `reset` whose `chain_reset` fails (the harness's chain is then
+//! unknown, and may be the previous file's), and each check it leaves fails at every level it
+//! carries, as a failed call would. `--known-failures` names a level 0 failure as
+//! `<file> check <n>`, a tip set that differs as `<file> check <n> tips` and a file's errors as
+//! `<file> errors from event <n>`, `<n>` being the event whose replay recorded the first one. No
+//! entry waives the errors of a file with a defect: the file or a block sidecar cannot be read,
+//! the file does not start with a reset, or an event cannot be replayed as it stands. The events a
+//! stopped replay leaves are still read for defects, though not sent.
 
 use crate::check::{short_hash, shorten, Ctx};
 use crate::hex;
@@ -186,6 +190,27 @@ fn check_counts(meta: &Value, events: &[Value]) -> Result<(), String> {
     }
 }
 
+/// Refuses events that do not start with a `reset` (CORPUS.md section 2.2: always the second line).
+/// Not part of `read_events`: interop and peer-sync read a file for its final chain and never
+/// replay it into a harness that holds an earlier file's chain.
+fn starts_with_reset(events: &[Value]) -> Result<(), String> {
+    let Some(first) = events.first() else {
+        return Err("no event after the meta event, so no reset (CORPUS.md section 2.2)".into());
+    };
+    if first["type"] == "reset" {
+        return Ok(());
+    }
+    let reset = match events.iter().position(|e| e["type"] == "reset") {
+        Some(i) => format!("the first reset is event {i}"),
+        None => "the file has no reset".into(),
+    };
+    Err(format!(
+        "event 0 (line 2) is a {} event, not the reset a file starts with \
+         (CORPUS.md section 2.2); {reset}",
+        first["type"]
+    ))
+}
+
 /// The serialized block of a `block` event: its `hex`, or the bytes of its blob (checked against
 /// `sha256` and `size`). The block hash is checked against `hash`.
 pub fn block_bytes(ev: &Value, base: &Path) -> Result<Vec<u8>, String> {
@@ -283,8 +308,8 @@ pub struct FileResult {
     pub l0_fail: u64,
     /// Normative checks that failed as `--known-failures` says (not in `l0_fail`).
     pub l0_known: u64,
-    /// Normative checks after the replay stopped on too many errors (also counted in `normative`,
-    /// and in `l0_fail` or `l0_known`).
+    /// Normative checks after the replay stopped (also counted in `normative`, and in `l0_fail`
+    /// or `l0_known`).
     pub l0_skipped: u64,
     pub l0_other: u64,
     pub l0_other_fail: u64,
@@ -313,16 +338,17 @@ pub struct FileResult {
     pub restarts: u64,
     pub restarts_skipped: u64,
     pub redelivered: u64,
-    /// The last one says so when the replay stopped on too many errors.
+    /// The last one says so when the replay stopped.
     pub errors: Vec<String>,
     /// The 0-based index of the first event the replay did not reach after it stopped on too many
-    /// errors.
+    /// errors or a failed reset.
     pub stopped_at: Option<usize>,
     /// The 0-based index of the event whose replay recorded the first error; none for a file
     /// that could not be read.
     pub first_error_event: Option<usize>,
     /// The index in `errors` of the first error the file caused rather than the harness: the
-    /// file or a block sidecar cannot be read, or an event cannot be replayed as it stands.
+    /// file or a block sidecar cannot be read, the file does not start with a reset, or an event
+    /// cannot be replayed as it stands.
     pub defect: Option<usize>,
     pub outcomes: BTreeMap<String, u64>,
     pub seconds: f64,
@@ -456,8 +482,8 @@ fn check_at(idx: usize, ev: &Value) -> String {
     )
 }
 
-/// Counts check `ev` (event `idx`), which a replay stopped on too many errors did not reach, as
-/// failed at every level it carries, unless `--known-failures` names it at that level.
+/// Counts check `ev` (event `idx`), which a stopped replay did not reach, as failed at every level
+/// it carries, unless `--known-failures` names it at that level.
 fn skip_check(
     ctx: &Ctx,
     r: &mut FileResult,
@@ -544,9 +570,17 @@ pub fn replay_file(
         }
     };
     r.events = events.len() as u64;
+    if let Err(e) = starts_with_reset(&events) {
+        crate::known::unreached("corpus", |entry| names_file(&name, entry));
+        r.push_defect(format!("{}: {e}", path.display()));
+        return r;
+    }
 
-    let mut network: Option<Value> = None;
+    let mut network = Value::Null;
     let mut options = Value::Object(Map::new());
+    // The event of a reset whose chain_reset failed: the harness may still hold the chain of an
+    // earlier file, so nothing after it is sent.
+    let mut failed_reset: Option<usize> = None;
     let mut prefix: Vec<&Value> = Vec::new();
     let mut recent: Vec<String> = Vec::new();
     let mut diverged = false;
@@ -561,14 +595,18 @@ pub fn replay_file(
         if let Some(prev) = idx.checked_sub(1) {
             r.note_first_error(prev);
         }
-        if r.errors.len() > MAX_ERRORS {
+        let stop = match failed_reset {
+            Some(at) => Some(format!("the chain_reset of event {at} failed")),
+            None if r.errors.len() > MAX_ERRORS => Some("too many errors".to_string()),
+            None => None,
+        };
+        if let Some(why) = stop {
             // Every check left is counted at each of its levels and fails there, as a failed call
             // would: an entry waiving the file's errors must not pass the checks the stop leaves
             // unchecked. Each takes the entry that would waive it had it been replayed.
             // Every chain event left is still built, though not sent, so that a defect past the
             // stop, such as a missing sidecar, fails the file whatever the list waives.
             let reached = r.checks;
-            let mut saw_reset = network.is_some();
             for (i, ev) in events.iter().enumerate().skip(idx) {
                 match ev["type"].as_str().unwrap_or("") {
                     "check" => skip_check(ctx, &mut r, i, ev, fail_on_tips, &mut printed),
@@ -577,19 +615,14 @@ pub fn replay_file(
                             r.push_defect(format!("event {i} {kind}: {e}"));
                         }
                     }
-                    "reset" => saw_reset = true,
-                    "restart" => {
-                        if !saw_reset {
-                            r.push_defect(format!("event {i}: restart before any reset"));
-                        }
-                    }
+                    "reset" | "restart" => {}
                     "meta" => r.push_defect(format!("event {i}: a second meta event")),
                     other => r.push_defect(format!("event {i}: unknown event type {other:?}")),
                 }
             }
             r.stopped_at = Some(idx);
             r.errors.push(format!(
-                "too many errors, replay stopped at event {idx}: {} checks not replayed \
+                "{why}, replay stopped at event {idx}: {} checks not replayed \
                  ({} normative, {} with a tip set, {} with a UTXO hash)",
                 r.checks - reached,
                 r.l0_skipped,
@@ -619,19 +652,18 @@ pub fn replay_file(
                             }
                         }
                     }
-                    Err(e) => r.errors.push(format!("event {idx} chain_reset: {e}")),
+                    Err(e) => {
+                        r.errors.push(format!("event {idx} chain_reset: {e}"));
+                        failed_reset = Some(idx);
+                    }
                 }
-                network = Some(ev["network"].clone());
+                network = ev["network"].clone();
                 options = opts;
                 prefix.clear();
                 recent.clear();
             }
             "restart" => {
                 r.restarts += 1;
-                let Some(net) = &network else {
-                    r.push_defect(format!("event {idx}: restart before any reset"));
-                    continue;
-                };
                 let new_options = ev.get("options").cloned().unwrap_or_else(|| json!({}));
                 if restart_shortcut && new_options == options {
                     r.restarts_skipped += 1;
@@ -644,7 +676,7 @@ pub fn replay_file(
                 }
                 options = new_options;
                 let mut f = Map::new();
-                f.insert("network".into(), net.clone());
+                f.insert("network".into(), network.clone());
                 f.insert("options".into(), options.clone());
                 if let Err(e) = call(ctx, "chain_reset", &body(f)) {
                     r.errors
@@ -1158,7 +1190,7 @@ pub fn run_parallel(
         totals.redelivered,
         totals.outcomes.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
     ));
-    let stopped = "a replay stopped on too many errors before them";
+    let stopped = "a replay stopped before them";
     if totals.l0_skipped > 0 {
         ctx.stats.details.push(format!(
             "level 0: {} normative checks not replayed ({stopped})",
@@ -1287,40 +1319,116 @@ done"#;
         gz.finish().unwrap();
     }
 
-    #[test]
-    fn restart_shortcut_still_requires_a_reset() {
-        let events = [
-            json!({"type": "restart", "options": {}}),
-            json!({"type": "reset", "network": "regtest"}),
-            json!({"type": "restart", "options": {}}),
-        ];
-        with_file("early-restart", &events, |ctx, path| {
-            let r = replay_file(ctx, path, true, false);
-            assert_eq!(r.errors, ["event 0: restart before any reset"]);
-            assert_eq!((r.restarts, r.restarts_skipped), (2, 1));
-            assert!(!waived(&r, "corpus early-restart errors from event 0"));
-        });
+    /// `STUB` that also appends every request to file `log`.
+    fn logging_stub(script: &str, log: &Path) -> String {
+        let from = "while IFS= read -r line; do\n";
+        assert!(script.starts_with(from));
+        script.replacen(
+            from,
+            &format!("{from}  printf '%s\\n' \"$line\" >> '{}'\n", log.display()),
+            1,
+        )
+    }
+
+    /// The ops of the requests in `log`, in order, without the `info` the harness starts with.
+    fn logged_ops(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["op"].to_string())
+            .map(|op| op.trim_matches('"').to_string())
+            .filter(|op| op != "info")
+            .collect()
     }
 
     #[test]
-    fn restart_before_reset_is_a_defect_even_after_a_stop() {
-        let mut events =
-            vec![json!({"type": "invalidate", "hash": "ab", "now": 7}); MAX_ERRORS + 1];
-        let stopped = events.len();
-        events.extend([
+    fn a_file_must_start_with_a_reset() {
+        let reset = json!({"type": "reset", "network": "regtest"});
+        let check = json!({"type": "check", "n": 1, "tip": "t", "height": 0});
+        let restart = json!({"type": "restart", "options": {}});
+        let cases: [(&str, Vec<Value>, &str); 4] = [
+            (
+                "reset-absent",
+                vec![check.clone()],
+                "event 0 (line 2) is a \"check\" event, not the reset a file starts with \
+                 (CORPUS.md section 2.2); the file has no reset",
+            ),
+            (
+                "reset-late",
+                vec![check.clone(), reset.clone(), check.clone()],
+                "event 0 (line 2) is a \"check\" event, not the reset a file starts with \
+                 (CORPUS.md section 2.2); the first reset is event 1",
+            ),
+            (
+                "restart-first",
+                vec![restart.clone(), reset, restart],
+                "event 0 (line 2) is a \"restart\" event, not the reset a file starts with \
+                 (CORPUS.md section 2.2); the first reset is event 1",
+            ),
+            (
+                "no-events",
+                vec![],
+                "no event after the meta event, so no reset (CORPUS.md section 2.2)",
+            ),
+        ];
+        for (name, events, want) in cases {
+            let dir = std::env::temp_dir()
+                .join(format!("bcs-corpus-test-{}-{name}-log", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("requests");
+            let (r, path) = with_stub(name, &events, &logging_stub(STUB, &log), |ctx, path| {
+                (replay_file(ctx, path, true, false), path.to_path_buf())
+            });
+            assert_eq!(r.errors, [format!("{}: {want}", path.display())]);
+            assert_eq!((r.defect, r.checks, r.restarts), (Some(0), 0, 0));
+            // Nothing is sent, so nothing can read the chain an earlier file left.
+            assert_eq!(logged_ops(&log), Vec::<String>::new(), "{name}");
+            assert!(!waived(&r, &format!("corpus {name} errors")));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_failed_reset_stops_the_replay() {
+        let events = [
+            json!({"type": "reset", "network": "regtest", "options": {"refuse": true}}),
+            json!({"type": "invalidate", "hash": "ab", "now": 7}),
+            json!({"type": "check", "n": 1, "tip": "t", "height": 0}),
             json!({"type": "restart", "options": {}}),
-            json!({"type": "reset", "network": "regtest"}),
-            json!({"type": "restart", "options": {}}),
-        ]);
-        let r = replay("stopped-restart", &events);
-        assert_eq!(r.stopped_at, Some(stopped));
-        assert_eq!(r.defect, Some(stopped));
-        assert_eq!(
-            r.errors[stopped],
-            format!("event {stopped}: restart before any reset")
+            json!({"type": "check", "n": 2, "tip": "t", "height": 0,
+                   "tips": [{"hash": "t", "height": 0, "status": "active"}]}),
+        ];
+        let dir = std::env::temp_dir().join(format!(
+            "bcs-corpus-test-{}-failed-reset-log",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("requests");
+        let r = with_stub(
+            "failed-reset",
+            &events,
+            &logging_stub(STUB, &log),
+            |ctx, path| replay_file(ctx, path, false, false),
         );
-        assert_eq!(r.errors.len(), stopped + 2);
-        assert!(!waived(&r, "corpus stopped-restart errors from event 0"));
+        // The stub answers chain_tip with the tip both checks expect: only a replay that went on
+        // after the refused reset would pass them.
+        assert_eq!(logged_ops(&log), ["chain_reset"]);
+        assert_eq!(
+            r.errors,
+            [
+                "event 0 chain_reset: bad_request: refused",
+                "the chain_reset of event 0 failed, replay stopped at event 1: 2 checks not \
+                 replayed (2 normative, 1 with a tip set, 0 with a UTXO hash)"
+            ]
+        );
+        assert_eq!(r.stopped_at, Some(1));
+        assert_eq!((r.normative, r.l0_fail, r.l0_skipped), (2, 2, 2));
+        assert_eq!((r.l1, r.l1_fail), (1, 1));
+        // The harness's error, not the file's: an entry still waives the errors, though not the
+        // checks the stop left.
+        assert_eq!(r.defect, None);
+        assert!(waived(&r, "corpus failed-reset errors from event 0"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
