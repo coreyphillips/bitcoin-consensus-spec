@@ -643,12 +643,18 @@ pub fn replay_file(
                         if let Some(want) = ev["genesis"].as_str() {
                             match a.get("genesis").and_then(Value::as_str) {
                                 Some(got) if got == want => {}
-                                Some(got) => r.errors.push(format!(
-                                    "event {idx}: chain_reset returned genesis {got}, expected {want}"
-                                )),
-                                None => r.errors.push(format!(
-                                    "event {idx}: chain_reset returned no genesis, expected {want}"
-                                )),
+                                Some(got) => {
+                                    r.errors.push(format!(
+                                        "event {idx}: chain_reset returned genesis {got}, expected {want}"
+                                    ));
+                                    failed_reset = Some(idx);
+                                }
+                                None => {
+                                    r.errors.push(format!(
+                                        "event {idx}: chain_reset returned no genesis, expected {want}"
+                                    ));
+                                    failed_reset = Some(idx);
+                                }
                             }
                         }
                     }
@@ -1588,7 +1594,7 @@ done"#;
             json!({"type": "reset", "network": "regtest", "genesis": "g"}),
             json!({"type": "check", "n": 1, "tip": "t", "height": 0}),
         ];
-        let errors = |name: &str, answer: Option<&str>| {
+        let replay = |name: &str, answer: Option<&str>| {
             let script = match answer {
                 None => STUB.to_string(),
                 Some(g) => stub_with(
@@ -1601,17 +1607,20 @@ done"#;
             with_stub(name, &events, &script, |ctx, path| {
                 replay_file(ctx, path, false, false)
             })
-            .errors
         };
-        assert_eq!(errors("genesis-same", Some("g")), Vec::<String>::new());
-        assert_eq!(
-            errors("genesis-differs", Some("h")),
-            ["event 0: chain_reset returned genesis h, expected g"]
-        );
-        assert_eq!(
-            errors("genesis-absent", None),
-            ["event 0: chain_reset returned no genesis, expected g"]
-        );
+        assert!(replay("genesis-same", Some("g")).errors.is_empty());
+        for (name, answer, returned) in [
+            ("genesis-differs", Some("h"), "genesis h"),
+            ("genesis-absent", None, "no genesis"),
+        ] {
+            let r = replay(name, answer);
+            assert_eq!(
+                r.errors[0],
+                format!("event 0: chain_reset returned {returned}, expected g")
+            );
+            assert_eq!((r.stopped_at, r.l0_fail, r.l0_skipped), (Some(1), 1, 1));
+            assert!(waived(&r, &format!("corpus {name} errors from event 0")));
+        }
     }
 
     #[test]
