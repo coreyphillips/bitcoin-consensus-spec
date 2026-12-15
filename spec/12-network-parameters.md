@@ -137,13 +137,13 @@ pub const DEFAULT_SIGNET_CHALLENGE: &str = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3
 
 ## 12.5 Test overrides
 
-For testing, Bitcoin Core lets the deployment heights of non-mainnet networks be overridden (`-testactivationheight=name@height` with `name` one of `bip34`, `dersig`, `cltv`, `csv`, `segwit`), and lets regtest enforce BIP94 (`-test=bip94`). Signet accepts a custom challenge (`-signetchallenge`). The conformance suite's recorded scenarios use these options, so implementations that want to pass the suite MUST support them for non-mainnet networks. Any other deployment name, and any deployment override on mainnet, is an error. (Core: `HandleDeploymentArgs`, `ReadTestNetArgs`, `ReadSigNetArgs`, `ReadRegTestArgs`, `src/chainparams.cpp`; mainnet refuses `-testactivationheight` in `AppInitParameterInteraction`, `src/init.cpp`.)
+For testing, Bitcoin Core lets the deployment heights of non-mainnet networks be overridden (`-testactivationheight=name@height` with `name` one of `bip34`, `dersig`, `cltv`, `csv`, `segwit`), and lets regtest enforce BIP94 (`-test=bip94`). Signet accepts a custom challenge (`-signetchallenge`). The conformance suite's recorded scenarios use these options, so implementations that want to pass the suite MUST support them for non-mainnet networks. Any other deployment name, and any deployment override on mainnet, is an error. So is a height outside `0 <= height < 2147483647`: Bitcoin Core refuses to start with a negative height or with `i32::MAX`, and checks the height before the name. (Core: `HandleDeploymentArgs`, `ReadTestNetArgs`, `ReadSigNetArgs`, `ReadRegTestArgs`, `src/chainparams.cpp`; mainnet refuses `-testactivationheight` in `AppInitParameterInteraction`, `src/init.cpp`.)
 
 ```rust
 /// Test overrides. Core: `CChainParams::DeploymentOptions`, `RegTestOptions`, `SigNetOptions`.
 #[derive(Clone, Debug, Default)]
 pub struct NetworkOptions {
-    /// `(name, height)` with name one of bip34, dersig, cltv, csv, segwit.
+    /// `(name, height)` with name one of bip34, dersig, cltv, csv, segwit, and `0 <= height < i32::MAX`.
     pub activation_heights: Vec<(String, i32)>,
     /// Regtest only.
     pub enforce_bip94: bool,
@@ -159,7 +159,8 @@ fn target_from_hex(text: &str) -> U256 {
     U256::from_be_bytes(&hex_decode(text).expect("valid constant"))
 }
 
-/// Builds the parameters of a network. Fails on an unknown deployment name or a mainnet override.
+/// Builds the parameters of a network. Fails on an unknown deployment name, a height out of range or a
+/// mainnet override.
 pub fn network_params(network: Network, options: &NetworkOptions) -> Result<NetworkParams, String> {
     let satoshi_script = p2pk_script(&hex_decode(SATOSHI_PUBKEY).unwrap());
     let main_limit = target_from_hex("00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
@@ -241,6 +242,9 @@ pub fn network_params(network: Network, options: &NetworkOptions) -> Result<Netw
         return Err("deployment overrides are not allowed on mainnet".into());
     }
     for (name, height) in &options.activation_heights {
+        if *height < 0 || *height == i32::MAX {
+            return Err(format!("activation height {height} for {name} is out of range"));
+        }
         match name.as_str() {
             "bip34" => consensus.bip34_height = *height,
             "dersig" => consensus.bip66_height = *height,
@@ -285,10 +289,26 @@ mod network_parameter_tests {
 
     #[test]
     fn rejected_overrides() {
-        let heights = |name: &str| NetworkOptions { activation_heights: vec![(name.to_string(), 5)], ..NetworkOptions::default() };
-        assert_eq!(network_params(Network::Regtest, &heights("segwit")).unwrap().consensus.segwit_height, 5);
-        assert!(network_params(Network::Regtest, &heights("taproot")).is_err());
-        assert!(network_params(Network::Main, &heights("segwit")).is_err());
+        let at = |name: &str, height: i32| NetworkOptions { activation_heights: vec![(name.to_string(), height)], ..NetworkOptions::default() };
+        let error = |network, name, height| network_params(network, &at(name, height)).err().unwrap_or_default();
+        assert_eq!(network_params(Network::Regtest, &at("segwit", 5)).unwrap().consensus.segwit_height, 5);
+        assert_eq!(error(Network::Regtest, "taproot", 5), "unknown deployment taproot");
+        assert_eq!(error(Network::Main, "segwit", 5), "deployment overrides are not allowed on mainnet");
+        // Bitcoin Core v32.1 starts with `-testactivationheight=segwit@0` and `segwit@2147483646`, and
+        // refuses `segwit@-1`, `segwit@2147483647` and `taproot@-1` as invalid heights.
+        for name in ["bip34", "dersig", "cltv", "csv", "segwit"] {
+            for height in [0, i32::MAX - 1] {
+                for network in [Network::Testnet3, Network::Testnet4, Network::Signet, Network::Regtest] {
+                    assert!(network_params(network, &at(name, height)).is_ok(), "{network:?} {name}@{height}");
+                }
+            }
+            for height in [i32::MIN, -1, i32::MAX] {
+                assert_eq!(error(Network::Regtest, name, height), format!("activation height {height} for {name} is out of range"));
+            }
+        }
+        assert_eq!(error(Network::Regtest, "taproot", -1), "activation height -1 for taproot is out of range");
+        let segwit = |height| network_params(Network::Regtest, &at("segwit", height)).unwrap().consensus.segwit_height;
+        assert_eq!((segwit(0), segwit(i32::MAX - 1)), (0, i32::MAX - 1));
     }
 }
 ```

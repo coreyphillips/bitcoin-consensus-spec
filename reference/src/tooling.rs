@@ -254,11 +254,11 @@ pub fn parse_network_options(value: Option<&Json>) -> Result<NetworkOptions, Str
     for (key, value) in opts {
         match (key.as_str(), value) {
             ("testactivationheight", Json::Obj(heights)) => {
+                // Only narrows the integer; `network_params` (chapter 12 section 12.5) holds the range.
                 for (name, height) in heights {
-                    match height {
-                        Json::Int(h) if *h >= 0 && *h <= i32::MAX as i128 => options.activation_heights.push((name.clone(), *h as i32)),
-                        _ => return Err("activation height must be a non-negative integer".into()),
-                    }
+                    let Json::Int(h) = height else { return Err("activation height must be an integer".into()) };
+                    let h = i32::try_from(*h).map_err(|_| format!("activation height {h} for {name} is out of range"))?;
+                    options.activation_heights.push((name.clone(), h));
                 }
             }
             ("test", Json::Arr(tests)) => {

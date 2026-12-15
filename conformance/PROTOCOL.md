@@ -178,7 +178,7 @@ Discards all chain state and starts a fresh chain containing only the genesis bl
 | `network` | string | `main`, `testnet3`, `testnet4`, `signet` or `regtest` |
 | `options` | object, optional | Network parameter overrides (specification chapter 12): `{"testactivationheight": {"bip34": 2, "segwit": 120}, "test": ["bip94"], "signetchallenge": hex}` |
 
-Response: `{"genesis": hash}` in display order. A deployment name chapter 12 does not list, or any `testactivationheight` on `main`, is a `bad_request`.
+Response: `{"genesis": hash}` in display order. A deployment name chapter 12 does not list, a height outside `0 <= height < 2147483647`, or any `testactivationheight` on `main`, is a `bad_request`, and the previous chain stays.
 
 ### 4.9 `chain_process_block`
 
