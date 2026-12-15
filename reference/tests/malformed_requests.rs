@@ -150,6 +150,56 @@ fn regtest_block_1() -> Vec<u8> {
 }
 
 #[test]
+fn bad_activation_heights_are_refused_before_the_chain_changes() {
+    let block = bcs::hex_encode(&regtest_block_1());
+    let reset = |id: u32, network: &str, heights: &str| {
+        format!(r#"{{"id":{id},"op":"chain_reset","network":"{network}","options":{{"testactivationheight":{heights}}}}}"#)
+    };
+    // (request, expected words in the message)
+    let refused = [
+        (reset(3, "regtest", r#"{"segwit":-1}"#), "activation height -1 for segwit is out of range"),
+        (reset(4, "regtest", r#"{"segwit":2147483647}"#), "activation height 2147483647 for segwit is out of range"),
+        (reset(5, "regtest", r#"{"bip34":-2147483649}"#), "activation height -2147483649 for bip34 is out of range"),
+        // These two would wrap to 0 and 5 if narrowed to 32 bits before the check.
+        (reset(6, "regtest", r#"{"csv":4294967296}"#), "activation height 4294967296 for csv is out of range"),
+        (reset(7, "regtest", r#"{"cltv":4294967301}"#), "activation height 4294967301 for cltv is out of range"),
+        (reset(8, "regtest", r#"{"dersig":170141183460469231731687303715884105728}"#), "must be an integer"),
+        (reset(9, "regtest", r#"{"segwit":"5"}"#), "must be an integer"),
+        (reset(10, "regtest", r#"{"taproot":-1}"#), "activation height -1 for taproot is out of range"),
+        (reset(11, "regtest", r#"{"taproot":5}"#), "unknown deployment taproot"),
+        (reset(12, "main", r#"{"segwit":-1}"#), "not allowed on mainnet"),
+    ];
+    let mut lines = vec![
+        r#"{"id":1,"op":"chain_reset","network":"regtest"}"#.to_string(),
+        format!(r#"{{"id":2,"op":"chain_process_block","block":"{block}","now":1296688603}}"#),
+    ];
+    lines.extend(refused.iter().map(|(request, _)| request.clone()));
+    lines.push(r#"{"id":13,"op":"chain_tip"}"#.into());
+    lines.push(reset(14, "regtest", r#"{"segwit":0}"#));
+    lines.push(reset(15, "testnet4", r#"{"bip34":2147483646,"dersig":0,"cltv":0,"csv":0,"segwit":2147483646}"#));
+    lines.push(r#"{"id":16,"op":"chain_tip"}"#.into());
+    let responses = exchange(&lines);
+
+    assert_eq!(responses[1].get("height"), Some(&Json::Int(1)), "{:?}", responses[1]);
+    for ((request, message), response) in refused.iter().zip(&responses[2..]) {
+        assert_eq!(response.get("error"), Some(&Json::Str("bad_request".into())), "{request}");
+        let text = match response.get("message") {
+            Some(Json::Str(text)) => text.as_str(),
+            other => panic!("{request}: message {other:?}"),
+        };
+        assert!(text.contains(message), "{request}: {text}");
+    }
+    let tip = &responses[2 + refused.len()];
+    assert_eq!(tip.get("height"), Some(&Json::Int(1)), "a refused reset replaced the chain: {tip:?}");
+    assert_eq!(tip.get("tip"), responses[1].get("tip"));
+    let accepted = &responses[3 + refused.len()..];
+    assert_eq!(accepted[0].get("genesis"), responses[0].get("genesis"), "{:?}", accepted[0]);
+    let testnet4 = "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043";
+    assert_eq!(accepted[1].get("genesis"), Some(&Json::Str(testnet4.into())), "{:?}", accepted[1]);
+    assert_eq!(accepted[2].get("tip"), Some(&Json::Str(testnet4.into())), "{:?}", accepted[2]);
+}
+
+#[test]
 fn bad_delivery_options_are_refused_before_the_chain_changes() {
     let block = bcs::hex_encode(&regtest_block_1());
     let header = &block[..160];
