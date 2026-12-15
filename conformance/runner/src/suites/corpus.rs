@@ -2,7 +2,11 @@
 //!
 //! A file whose first event is not a `reset` is refused before anything is sent: a harness replays
 //! many files in turn, and a check reached before the file's own reset would read the chain of the
-//! one before it. Each other `*.jsonl.gz` file is replayed exactly as CORPUS.md section 4 says:
+//! one before it. So is a file with a malformed field (a header that is not 80 bytes of hex, a
+//! `via` other than `p2p` or `rpc`, a `requested` that is not a boolean, a check `chainwork` that
+//! is not 64 hex digits): the checks after an event the replay could not send would read a chain
+//! the file does not describe. An optional field that is absent is no defect. Each other
+//! `*.jsonl.gz` file is replayed exactly as CORPUS.md section 4 says:
 //!
 //! - `reset` becomes `chain_reset` (the returned genesis must equal the event's `genesis`);
 //! - `block`, `headers` and `invalidate` become `chain_process_block` (with `now`, `via` and
@@ -27,8 +31,8 @@
 //! `<file> check <n>`, a tip set that differs as `<file> check <n> tips` and a file's errors as
 //! `<file> errors from event <n>`, `<n>` being the event whose replay recorded the first one. No
 //! entry waives the errors of a file with a defect: the file or a block sidecar cannot be read,
-//! the file does not start with a reset, or an event cannot be replayed as it stands. The events a
-//! stopped replay leaves are still read for defects, though not sent.
+//! the file does not start with a reset or has a malformed field, or an event cannot be replayed
+//! as it stands. The events a stopped replay leaves are still read for defects, though not sent.
 
 use crate::check::{short_hash, shorten, Ctx};
 use crate::hex;
@@ -259,7 +263,82 @@ fn body(fields: Map<String, Value>) -> String {
     s[1..s.len() - 1].to_string()
 }
 
-/// The protocol request of a `block`, `headers` or `invalidate` event: (op, fields).
+/// The `via` of a `block` or `headers` event, if it has one. A value other than `"p2p"` or `"rpc"`
+/// is an error, `null` too: a harness would read it as absent and deliver the default way.
+fn event_via(ev: &Value) -> Result<Option<&Value>, String> {
+    match ev.get("via") {
+        None => Ok(None),
+        Some(v) if matches!(v.as_str(), Some("p2p" | "rpc")) => Ok(Some(v)),
+        Some(v) => Err(format!("via is {v}, not \"p2p\" or \"rpc\"")),
+    }
+}
+
+/// The `requested` of a `block` event, if it has one: a boolean.
+fn event_requested(ev: &Value) -> Result<Option<&Value>, String> {
+    match ev.get("requested") {
+        None => Ok(None),
+        Some(r @ Value::Bool(_)) => Ok(Some(r)),
+        Some(r) => Err(format!("requested is {r}, not a boolean")),
+    }
+}
+
+/// The headers of a `headers` event, each 80 bytes of hex, as lowercase hex (as a block's hex is
+/// sent).
+fn event_headers(ev: &Value) -> Result<Vec<Value>, String> {
+    let headers = ev["headers"]
+        .as_array()
+        .ok_or("headers event without headers")?;
+    let mut sent = Vec::with_capacity(headers.len());
+    for (i, h) in headers.iter().enumerate() {
+        let bytes = h
+            .as_str()
+            .ok_or_else(|| format!("headers[{i}] is {h}, not a hex string"))
+            .and_then(|s| hex::decode(s).map_err(|e| format!("headers[{i}]: {e}")))?;
+        if bytes.len() != 80 {
+            return Err(format!("headers[{i}] is {} bytes, not 80", bytes.len()));
+        }
+        sent.push(json!(hex::encode(&bytes)));
+    }
+    Ok(sent)
+}
+
+/// The `chainwork` a check expects, if it carries one: 64 hex digits (CORPUS.md section 2.7).
+fn check_chainwork(ev: &Value) -> Result<Option<&str>, String> {
+    let Some(w) = ev.get("chainwork") else {
+        return Ok(None);
+    };
+    match w.as_str() {
+        Some(s) if s.len() == 64 && hex::decode(s).is_ok() => Ok(Some(s)),
+        _ => Err(format!("chainwork is {w}, not 64 hex digits")),
+    }
+}
+
+/// Every malformed header, `via`, `requested` and check `chainwork` of a file, each as the error
+/// the file is refused with. These are checked before anything is sent: once the replay skipped
+/// an event it could not send, every check after it would read a chain the file does not
+/// describe, and fail against an implementation that is right.
+fn malformed_fields(events: &[Value]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (i, ev) in events.iter().enumerate() {
+        let checked = match ev["type"].as_str() {
+            Some("block") => event_via(ev).and(event_requested(ev)).map(drop),
+            Some("headers") => event_headers(ev).and(event_via(ev)).map(drop),
+            Some("check") => check_chainwork(ev).map(drop),
+            _ => Ok(()),
+        };
+        if let Err(e) = checked {
+            found.push(format!(
+                "event {i} {}: {e}",
+                ev["type"].as_str().unwrap_or("")
+            ));
+        }
+    }
+    found
+}
+
+/// The protocol request of a `block`, `headers` or `invalidate` event: (op, fields). A field the
+/// request carries is checked here, so that a malformed one is the file's error, not the
+/// harness's. A header's proof of work and a block's contents are left to the harness.
 pub fn event_request(ev: &Value, base: &Path) -> Result<(&'static str, String), String> {
     let mut f = Map::new();
     let now = ev["now"].as_i64().ok_or("event without integer now")?;
@@ -267,21 +346,18 @@ pub fn event_request(ev: &Value, base: &Path) -> Result<(&'static str, String), 
         Some("block") => {
             f.insert("block".into(), json!(hex::encode(&block_bytes(ev, base)?)));
             f.insert("now".into(), json!(now));
-            if let Some(via) = ev.get("via") {
+            if let Some(via) = event_via(ev)? {
                 f.insert("via".into(), via.clone());
             }
-            if let Some(requested) = ev.get("requested") {
+            if let Some(requested) = event_requested(ev)? {
                 f.insert("requested".into(), requested.clone());
             }
             Ok(("chain_process_block", body(f)))
         }
         Some("headers") => {
-            let headers = ev["headers"]
-                .as_array()
-                .ok_or("headers event without headers")?;
-            f.insert("headers".into(), Value::Array(headers.clone()));
+            f.insert("headers".into(), Value::Array(event_headers(ev)?));
             f.insert("now".into(), json!(now));
-            if let Some(via) = ev.get("via") {
+            if let Some(via) = event_via(ev)? {
                 f.insert("via".into(), via.clone());
             }
             Ok(("chain_process_headers", body(f)))
@@ -575,6 +651,14 @@ pub fn replay_file(
         r.push_defect(format!("{}: {e}", path.display()));
         return r;
     }
+    let malformed = malformed_fields(&events);
+    if !malformed.is_empty() {
+        crate::known::unreached("corpus", |entry| names_file(&name, entry));
+        for e in malformed {
+            r.push_defect(e);
+        }
+        return r;
+    }
 
     let mut network = Value::Null;
     let mut options = Value::Object(Map::new());
@@ -750,7 +834,8 @@ pub fn replay_file(
                 );
                 let at = check_at(idx, ev);
                 let loc = format!("{name} check {n} {at}");
-                // Level 0, with the chain work when the check carries it.
+                // Level 0, with the chain work when the check carries it (`malformed_fields`
+                // refused the file if that is not 64 hex digits).
                 let want_work = ev.get("chainwork").and_then(Value::as_str);
                 let got = call(ctx, "chain_tip", "");
                 let got_work = got
@@ -1262,7 +1347,7 @@ mod tests {
     *'"op":"info"'*) printf '{"id":%s,"ok":true,"name":"stub","version":"0","spec_version":"0","ops":["info","chain_reset","chain_process_block","chain_process_headers","chain_invalidate","chain_tip","chain_tips","utxo_hash"]}\n' "$id";;
     *'"refuse":true'*) printf '{"id":%s,"ok":false,"error":"bad_request","message":"refused"}\n' "$id";;
     *'"op":"chain_reset"'*) printf '{"id":%s,"ok":true}\n' "$id";;
-    *'"op":"chain_tip"'*) printf '{"id":%s,"ok":true,"tip":"t","height":0,"chainwork":"02"}\n' "$id";;
+    *'"op":"chain_tip"'*) printf '{"id":%s,"ok":true,"tip":"t","height":0,"chainwork":"0000000000000000000000000000000000000000000000000000000000000002"}\n' "$id";;
     *'"op":"chain_tips"'*) printf '{"id":%s,"ok":true,"tips":[{"hash":"t","height":0,"status":"active"}]}\n' "$id";;
     *) printf '{"id":%s,"ok":false,"error":"internal","message":"stub"}\n' "$id";;
   esac
@@ -1548,24 +1633,52 @@ done"#;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A check of the stub's tip, with `chainwork` set to `work` unless it is `None`.
+    fn work_check(work: Option<Value>) -> Value {
+        let mut c = json!({"type": "check", "n": 1, "tip": "t", "height": 0});
+        if let Some(w) = work {
+            c["chainwork"] = w;
+        }
+        c
+    }
+
     #[test]
     fn a_check_with_chainwork_needs_that_work() {
         let reset = json!({"type": "reset", "network": "regtest"});
-        let check = |work: Option<&str>| {
-            let mut c = json!({"type": "check", "n": 1, "tip": "t", "height": 0});
-            if let Some(w) = work {
-                c["chainwork"] = json!(w);
-            }
-            c
-        };
-        let fails = |name: &str, work: Option<&str>| {
-            let r = replay(name, &[reset.clone(), check(work)]);
+        let work = |last: &str| Some(json!(format!("{}{last}", "0".repeat(62))));
+        let fails = |name: &str, work: Option<Value>| {
+            let r = replay(name, &[reset.clone(), work_check(work)]);
             assert!(r.errors.is_empty(), "{:?}", r.errors);
             r.l0_fail
         };
         assert_eq!(fails("work-absent", None), 0);
-        assert_eq!(fails("work-same", Some("02")), 0);
-        assert_eq!(fails("work-differs", Some("04")), 1);
+        assert_eq!(fails("work-same", work("02")), 0);
+        assert_eq!(fails("work-differs", work("04")), 1);
+    }
+
+    #[test]
+    fn a_malformed_chainwork_is_a_defect_not_an_absent_one() {
+        let reset = json!({"type": "reset", "network": "regtest"});
+        // The stub's chain_tip matches the tip of each check: only the work can fail it.
+        for (name, work) in [
+            ("work-number", json!(0)),
+            ("work-null", Value::Null),
+            ("work-short", json!("02")),
+            ("work-long", json!("0".repeat(66))),
+            ("work-not-hex", json!("g".repeat(64))),
+        ] {
+            let r = replay(name, &[reset.clone(), work_check(Some(work.clone()))]);
+            assert_eq!(
+                r.errors,
+                [format!(
+                    "event 1 check: chainwork is {work}, not 64 hex digits"
+                )],
+                "{name}"
+            );
+            // Refused before the replay, so the check is not counted.
+            assert_eq!((r.defect, r.checks), (Some(0), 0), "{name}");
+            assert!(!waived(&r, &format!("corpus {name} errors from event 1")));
+        }
     }
 
     #[test]
@@ -2070,5 +2183,131 @@ done"#;
             event_request(&ev, Path::new(".")).unwrap(),
             ("chain_invalidate", r#""hash":"ab","now":7"#.to_string())
         );
+    }
+
+    /// The request fields `event_request` builds for `ev`, or its error.
+    fn request_fields(ev: &Value) -> Result<Value, String> {
+        event_request(ev, Path::new("."))
+            .map(|(_, body)| serde_json::from_str(&format!("{{{body}}}")).unwrap())
+    }
+
+    #[test]
+    fn malformed_delivery_fields_are_refused() {
+        let block = json!({"type": "block", "hash": GENESIS_HASH, "hex": GENESIS, "now": 5});
+        let with = |field: &str, value: Value| {
+            let mut ev = block.clone();
+            ev[field] = value;
+            request_fields(&ev)
+        };
+        // Omitted, the harness's defaults apply (PROTOCOL.md section 4.9).
+        assert_eq!(
+            request_fields(&block).unwrap(),
+            json!({"block": GENESIS, "now": 5})
+        );
+        assert_eq!(with("via", json!("rpc")).unwrap()["via"], "rpc");
+        assert_eq!(with("requested", json!(true)).unwrap()["requested"], true);
+        for (field, value, want) in [
+            ("via", json!("rppc"), r#"via is "rppc", not "p2p" or "rpc""#),
+            ("via", json!("P2P"), r#"via is "P2P", not "p2p" or "rpc""#),
+            ("via", json!(1), r#"via is 1, not "p2p" or "rpc""#),
+            ("via", Value::Null, r#"via is null, not "p2p" or "rpc""#),
+            (
+                "requested",
+                json!("false"),
+                r#"requested is "false", not a boolean"#,
+            ),
+            ("requested", json!(0), "requested is 0, not a boolean"),
+            ("requested", Value::Null, "requested is null, not a boolean"),
+        ] {
+            assert_eq!(with(field, value), Err(want.to_string()));
+        }
+
+        let headers = |h: Value| json!({"type": "headers", "headers": h, "now": 5, "via": "p2p"});
+        let mut bad_via = headers(json!([]));
+        bad_via["via"] = json!("peer");
+        assert_eq!(
+            request_fields(&bad_via),
+            Err(r#"via is "peer", not "p2p" or "rpc""#.to_string())
+        );
+        let header = &GENESIS[..160];
+        for (h, want) in [
+            (json!(["0011"]), "headers[0] is 2 bytes, not 80".to_string()),
+            (
+                json!([header, &GENESIS[..162]]),
+                "headers[1] is 81 bytes, not 80".to_string(),
+            ),
+            (
+                json!([format!("{}zz", &header[..158])]),
+                format!(
+                    "headers[0]: invalid hex digit 'z' in \"{}zz\"",
+                    &header[..158]
+                ),
+            ),
+            (
+                json!([&header[..159]]),
+                format!("headers[0]: odd-length hex string {:?}", &header[..159]),
+            ),
+            (
+                json!([80]),
+                "headers[0] is 80, not a hex string".to_string(),
+            ),
+        ] {
+            assert_eq!(request_fields(&headers(h)), Err(want));
+        }
+    }
+
+    #[test]
+    fn well_formed_negative_events_reach_the_harness() {
+        // A header whose proof of work fails, and one in uppercase, which is sent lowercase.
+        let no_work = "00".repeat(80);
+        let upper = GENESIS[..160].to_uppercase();
+        let ev = json!({"type": "headers", "headers": [no_work, upper], "now": 5, "via": "rpc"});
+        assert_eq!(
+            request_fields(&ev).unwrap(),
+            json!({"headers": [no_work, &GENESIS[..160]], "now": 5, "via": "rpc"})
+        );
+        // A block whose transactions are cut short, and one with bytes after them: the header,
+        // and so the hash, is the event's.
+        for hex in [GENESIS[..200].to_string(), format!("{GENESIS}00")] {
+            let ev = json!({"type": "block", "hash": GENESIS_HASH, "hex": hex, "now": 5,
+                            "via": "p2p", "requested": false});
+            assert_eq!(request_fields(&ev).unwrap()["block"], json!(hex));
+        }
+    }
+
+    #[test]
+    fn a_malformed_event_past_a_stop_on_too_many_errors_fails_the_file() {
+        // The stub fails every invalidate, so a replay would stop before the malformed events.
+        let mut events = vec![json!({"type": "reset", "network": "regtest"})];
+        events.extend(
+            (0..=MAX_ERRORS).map(|_| json!({"type": "invalidate", "hash": "ab", "now": 7})),
+        );
+        let stop_at = events.len();
+        let headers = json!({"type": "headers", "headers": ["0011"], "now": 7});
+        let block = json!({"type": "block", "hash": GENESIS_HASH, "hex": GENESIS, "now": 7,
+                           "via": "rppc"});
+        let check = work_check(Some(json!(0)));
+        events.extend([headers, block, check]);
+        let r = replay("malformed-past-stop", &events);
+        // They are found before anything is sent: no invalidate error, no stop, no check.
+        assert_eq!(
+            r.errors,
+            [
+                format!("event {stop_at} headers: headers[0] is 2 bytes, not 80"),
+                format!(
+                    "event {} block: via is \"rppc\", not \"p2p\" or \"rpc\"",
+                    stop_at + 1
+                ),
+                format!(
+                    "event {} check: chainwork is 0, not 64 hex digits",
+                    stop_at + 2
+                ),
+            ]
+        );
+        assert_eq!((r.defect, r.stopped_at, r.checks), (Some(0), None, 0));
+        assert!(!waived(
+            &r,
+            "corpus malformed-past-stop errors from event 1"
+        ));
     }
 }

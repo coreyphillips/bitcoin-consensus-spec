@@ -1,6 +1,7 @@
 //! Malformed requests get a `bad_request` response (PROTOCOL.md section 2) and the harness keeps
 //! answering. The runner never sends these, so only this test covers them.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -92,4 +93,113 @@ fn malformed_requests_get_bad_request() {
         }
     }
     assert_eq!(by_id[&-16].get("tip"), by_id[&6].get("genesis"), "the chain changed after the regtest reset");
+}
+
+/// Sends `lines` to a fresh harness and returns its responses, one per line.
+fn exchange(lines: &[String]) -> Vec<BTreeMap<String, Json>> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_reference-harness"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start reference-harness");
+    let mut stdin = child.stdin.take().unwrap();
+    for line in lines {
+        let _ = writeln!(stdin, "{line}");
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let responses: Vec<_> = text
+        .lines()
+        .map(|r| match parse_json(r) {
+            Ok(Json::Obj(fields)) => fields,
+            other => panic!("not a JSON object: {r} ({other:?})"),
+        })
+        .collect();
+    assert_eq!(responses.len(), lines.len(), "one response per request:\n{text}");
+    responses
+}
+
+/// Regtest block 1: a coinbase alone on the regtest genesis block, with proof of work.
+fn regtest_block_1() -> Vec<u8> {
+    let genesis = "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206";
+    let mut prev = bcs::hex_decode(genesis).unwrap();
+    prev.reverse();
+    // Version 1, the null prevout, scriptSig OP_1 OP_0 (BIP34 height 1), one OP_1 output of 0.
+    let coinbase = bcs::hex_decode(&format!(
+        "01000000 01 {} ffffffff 02 5100 ffffffff 01 0000000000000000 01 51 00000000",
+        "00".repeat(32)
+    )
+    .replace(' ', ""))
+    .unwrap();
+    let mut header = Vec::new();
+    header.extend(0x2000_0000u32.to_le_bytes());
+    header.extend(&prev);
+    header.extend(bcs::sha256d(&coinbase));
+    header.extend(1_296_688_603u32.to_le_bytes());
+    header.extend(0x207f_ffffu32.to_le_bytes());
+    // Half of all hashes meet the regtest target; this keeps those below 0x7f00..00.
+    let nonce = (0u32..).find(|n| {
+        let mut h = header.clone();
+        h.extend(n.to_le_bytes());
+        bcs::sha256d(&h)[31] < 0x7f
+    });
+    header.extend(nonce.unwrap().to_le_bytes());
+    [header, vec![1], coinbase].concat()
+}
+
+#[test]
+fn bad_delivery_options_are_refused_before_the_chain_changes() {
+    let block = bcs::hex_encode(&regtest_block_1());
+    let header = &block[..160];
+    let now = 1_296_688_603;
+    let process = |id: u32, extra: &str| {
+        format!(r#"{{"id":{id},"op":"chain_process_block","block":"{block}","now":{now}{extra}}}"#)
+    };
+    let headers = |id: u32, extra: &str| {
+        format!(r#"{{"id":{id},"op":"chain_process_headers","headers":["{header}"],"now":{now}{extra}}}"#)
+    };
+    let refused = [
+        process(2, r#","via":"rppc""#),
+        process(3, r#","via":"RPC""#),
+        process(4, r#","via":1"#),
+        process(5, r#","via":null"#),
+        process(6, r#","requested":"false""#),
+        process(7, r#","requested":0"#),
+        process(8, r#","requested":null"#),
+        process(9, r#","via":"rpc","requested":"true""#),
+        headers(10, r#","via":"rppc""#),
+        headers(11, r#","via":null"#),
+    ];
+    let mut lines = vec![r#"{"id":1,"op":"chain_reset","network":"regtest"}"#.to_string()];
+    lines.extend(refused.iter().cloned());
+    lines.push(r#"{"id":12,"op":"chain_tips"}"#.into());
+    // The same header and block with the options omitted (p2p, requested) change the chain.
+    lines.push(headers(13, ""));
+    lines.push(process(14, ""));
+    let responses = exchange(&lines);
+
+    let genesis = responses[0]["genesis"].clone();
+    for (request, response) in refused.iter().zip(&responses[1..]) {
+        assert_eq!(response.get("ok"), Some(&Json::Bool(false)), "{request}");
+        assert_eq!(response.get("error"), Some(&Json::Str("bad_request".into())), "{request}");
+    }
+    let tips = match &responses[11]["tips"] {
+        Json::Arr(tips) => tips.clone(),
+        other => panic!("chain_tips: {other:?}"),
+    };
+    let only_genesis = match tips.as_slice() {
+        [Json::Obj(tip)] => tip["hash"] == genesis,
+        _ => false,
+    };
+    assert!(only_genesis, "a refused request changed the chain: {tips:?}");
+    let mut hash = bcs::sha256d(&bcs::hex_decode(header).unwrap());
+    hash.reverse();
+    let hash = Json::Str(bcs::hex_encode(&hash));
+    assert_eq!(responses[12].get("result"), Some(&Json::Str("accepted".into())), "{:?}", responses[12]);
+    assert_eq!(responses[12].get("best_header"), Some(&hash));
+    assert_eq!(responses[13].get("result"), Some(&Json::Str("accepted".into())), "{:?}", responses[13]);
+    assert_eq!(responses[13].get("tip"), Some(&hash));
+    assert_eq!(responses[13].get("height"), Some(&Json::Int(1)));
 }
