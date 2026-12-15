@@ -353,7 +353,9 @@ the final `best_header` is the last header the peer sent, and the peer sent at l
 a chain at least as high as the start height it announced in `version` (check `chain height`). A
 Bitcoin Core peer whose chain has less work than its `-minimumchainwork` answers `getheaders` with
 no header, which fails that check. The details report the peer, the height, the chain work
-(computed by the runner from the headers' `nBits`) and the time.
+(computed by the runner from the headers' `nBits`) and the time. That chain work is not compared:
+`chain_process_headers` answers with no work. The corpus suite compares work in
+`vectors/chainwork`.
 
 `--peer HOST[:PORT]` (default port of the network); a name is resolved and its addresses are tried
 in turn. `--network` is `main` (default), `testnet3`, `testnet4`, `signet` (default challenge) or
@@ -427,19 +429,22 @@ The interop suite gives a node only valid blocks, and the corpus suite gives an 
 blocks through its harness, one call at a time. Neither reaches the code a node runs when it
 validates blocks it downloaded itself, which may batch them (rbitcoin-org/rbitcoin#1537 was a
 consensus split in that code). In this suite the runner is the node's only peer and serves each
-scenario's blocks, including the ones Bitcoin Core rejects, through the node's own
+scenario's blocks, including recorded blocks Bitcoin Core rejects (the cases below), through the node's own
 synchronization. The node command (`--sync-node`, `PROTOCOL.md` section 5.1) is given
 `{network}`, `{datadir}`, `{peer}` (the runner) and `{options}`; it has no `{stop_at}`, because the
 node answers tip requests on its standard input and stops when told to.
 
 **Cases.** For each scenario (`--corpus`, default `vectors/blocks`; the interop suite's two
 exclusion rules apply), the final chain is the interop suite's. Every other recorded block whose
-parent is on it is a candidate. A fresh `bitcoind -regtest` with the scenario's options gets the
+parent is on it is a candidate, one per block hash: the byte variants the scenario records for a
+hash are taken together. A rejected block whose parent is off the final chain is not a candidate.
+A fresh `bitcoind -regtest` with the scenario's options gets the
 final chain with `submitblock`, and while each chain block is its tip, every candidate child of it
 goes to `getblocktemplate` in proposal mode: Core's checks for a block on its tip, all but proof of
 work. A candidate that Core rejects in every recorded byte variant is a case, with Core's reason;
 candidates Core accepts (valid side branches) and the rest are left out and counted in the
-details. The corpus has 2,922 candidates; feature_taproot alone has 2,577.
+details. The default corpus has 2,925 candidates (feature_taproot alone has 2,577). Bitcoin Core
+v32.1 rejects 2,882 of them; the other 43 are valid side branches.
 
 **Serving.** The runner accepts the version 1 transport and BIP324 version 2 (through the
 `bip324` crate; the specification does not define it), answers `version` (with `NODE_NETWORK` and
@@ -485,6 +490,11 @@ Each scenario runs in two modes:
   the cases left out are counted as a stated rule (the follow mode still checks them). Location:
   `<scenario> ibd <block hash>`.
 
+So a scenario schedules one follow check per case plus its final tip, and one ibd check per case
+up to `--ibd-limit`. With the default corpus and limit that is 3,113 checks: 2,882 cases and 22
+final tips in the follow mode, and 209 in the ibd mode. A passed case was offered its header but
+not necessarily its block, so the details count the case blocks delivered separately.
+
 A check that fails because the node did not answer (no connection, no `pong`, no tip, an `error`
 line) counts like a wrong tip; after three such checks in a row the rest of the mode is reported as
 `<scenario> <mode> not run`. The detail line of each scenario shows the cases, each mode's
@@ -498,5 +508,6 @@ check is kept (the scenario's path is printed); `--keep-temp` keeps all of them.
 
 `recorder/core_sync_node.py` runs Bitcoin Core v32.1 itself as the node (`-connect` to the runner:
 a manual peer, which Core never disconnects for an invalid block), which shows that the cases and
-the serving are right. The reference node cannot take this suite: its synchronization loop
+the serving are right. It is the node this suite is checked with (`RESULTS.md` section 1 has the
+dated run). The reference node cannot take this suite: its synchronization loop
 (specification chapter 14 section 14.5) stops at the first invalid block, by design.
