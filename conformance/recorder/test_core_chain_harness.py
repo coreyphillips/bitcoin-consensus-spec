@@ -277,5 +277,136 @@ class LiveHeadersMessageTest(unittest.TestCase):
         self.assertIsNone(self.h.node.header(late.hash_hex()))
 
 
+def header_at(time, prev=bytes(32)):
+    return blocklib.Header(struct.pack("<i32s32sIII", 0x20000000, prev, bytes(32), time, REGTEST_BITS, 0))
+
+
+class SignetClockTest(unittest.TestCase):
+    """A custom signet node restarts with -mocktime only when its clock would judge a header of
+    the event differently from `now`, and refuses before stopping when Core could not follow."""
+
+    def node(self, mocktime=None, known=(), tip_time=0):
+        node = harness.Node.__new__(harness.Node)
+        node.network, node.mocktime, node.tiebreak_lost = "signet", mocktime, False
+        node.header = lambda h: {"time": tip_time} if h in known else None
+        node.tip = lambda: {"bestblockhash": "tip"}
+        node.restarts = []
+        return node
+
+    def restarts(self, node, now, hdrs):
+        with mock.patch.object(node, "restart_at", node.restarts.append, create=True):
+            node.set_now(now, hdrs)
+        return node.restarts
+
+    def test_real_clock(self):
+        past = 1598918500
+        self.assertEqual(self.restarts(self.node(), past - MAX_FUTURE, [header_at(past)]), [])
+        self.assertEqual(self.restarts(self.node(), past - MAX_FUTURE - 1, [header_at(past)]), [past - MAX_FUTURE - 1])
+        # Within the margin the real clock may cross the boundary before Core reads it.
+        near = int(harness.time.time()) + MAX_FUTURE + harness.REAL_CLOCK_MARGIN // 2
+        self.assertEqual(self.restarts(self.node(), near, [header_at(near)]), [near])
+
+    def test_mock_clock_in_both_directions(self):
+        t = 1598918500
+        for clock, now, restart in [(t - MAX_FUTURE, t - MAX_FUTURE - 1, True), (t - MAX_FUTURE - 1, t - MAX_FUTURE, True),
+                                    (t - MAX_FUTURE - 1, t - 10 ** 6, False), (t, t - MAX_FUTURE, False)]:
+            with self.subTest(clock=clock, now=now):
+                self.assertEqual(self.restarts(self.node(clock), now, [header_at(t)]), [now] if restart else [])
+
+    def test_known_header_is_not_judged(self):
+        hd = header_at(1598918500)
+        self.assertEqual(self.restarts(self.node(1598918500, known=[hd.hash_hex()]), 1, [hd]), [])
+
+    def test_refusals_come_before_the_node_stops(self):
+        node = self.node(tip_time=1598918500, known=["tip"])
+        node.shutdown = mock.Mock()
+        for now in [1598918500 - MAX_FUTURE - 1, harness.MAX_MOCKTIME + 1]:
+            with self.subTest(now=now), self.assertRaises(harness.BadRequest):
+                node.restart_at(now)
+        node.shutdown.assert_not_called()
+
+    def test_invalidation_after_a_lost_tiebreak_is_refused(self):
+        h = harness.Harness()
+        h.node = self.node()
+        h.node.tiebreak_lost = True
+        h.node.call = mock.Mock()
+        with self.assertRaises(harness.BadRequest):
+            h.handle({"op": "chain_invalidate", "hash": "00" * 32, "now": 1})
+        h.node.call.assert_not_called()
+
+
+class RegtestClockTest(unittest.TestCase):
+    def test_setmocktime_in_both_directions(self):
+        core = FakeCore()
+        node = HeadersMessageTest.harness_on(None, core).node
+        for now in [NOW, NOW + 10, NOW - 10]:
+            node.set_now(now)
+            self.assertEqual(core.now, now)
+
+
+SIGNET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "vectors", "signet", "signet-blocks.jsonl.gz")
+
+
+@unittest.skipUnless(os.path.isfile(harness.BITCOIND), "no bitcoind at %s; set BCS_BITCOIND" % harness.BITCOIND)
+class LiveClockTest(unittest.TestCase):
+    """The event clock against Bitcoin Core v32.1 on both networks."""
+
+    def setUp(self):
+        self.h = harness.Harness()
+        self.addCleanup(lambda: self.h.node and self.h.node.stop())
+
+    def block(self, raw, now):
+        return self.h.handle({"op": "chain_process_block", "via": "rpc", "block": raw.hex(), "now": now})
+
+    def headers(self, hdrs, now, via="rpc"):
+        return self.h.handle({"op": "chain_process_headers", "via": via, "headers": [hd.raw.hex() for hd in hdrs], "now": now})
+
+    def tips(self):
+        return self.h.handle({"op": "chain_tips"})["tips"]
+
+    def test_signet(self):
+        import gzip
+        with gzip.open(SIGNET) as f:
+            rows = [json.loads(line) for line in f]
+        unsigned, one, two = (bytes.fromhex(rows[i]["hex"]) for i in (3, 7, 11))
+        t1, t2 = (blocklib.Header(b[:80]).time for b in (one, two))
+        genesis = self.h.handle(dict(rows[1], op="chain_reset"))["genesis"]
+        at_genesis = {"tip": genesis, "height": 0}
+        early, ok = t1 - MAX_FUTURE - 1, t1 - MAX_FUTURE
+        start = self.tips()
+        # 7,201 seconds early: rejected for now, every time, and nothing is stored.
+        for _ in range(2):
+            self.assertEqual(self.block(one, early), dict(at_genesis, result="temporary", reason="time-too-new"))
+            self.assertEqual(self.tips(), start)
+        self.assertEqual(self.headers([blocklib.Header(one[:80])], early),
+                         {"result": "temporary", "reason": "time-too-new", "index": 0, "best_header": genesis})
+        # Checks Core runs before the clock keep their answers.
+        self.assertEqual(self.block(unsigned, early), dict(at_genesis, result="invalid", reason="bad-signet-blksig"))
+        self.assertEqual(self.block(two, t2 - MAX_FUTURE - 1), dict(at_genesis, result="orphan", reason="prev-blk-not-found"))
+        self.assertEqual(self.tips(), start)
+        # 7,200 seconds early: the first acceptance, then a duplicate at either clock.
+        at_one = {"tip": blocklib.Header(one[:80]).hash_hex(), "height": 1}
+        self.assertEqual(self.block(one, ok), dict(at_one, result="accepted"))
+        self.assertEqual(self.block(one, ok), dict(at_one, result="duplicate"))
+        self.assertEqual(self.block(one, early), dict(at_one, result="duplicate"))
+        self.assertEqual(self.headers([blocklib.Header(one[:80])], early), {"result": "accepted", "best_header": at_one["tip"]})
+        self.assertEqual(self.block(two, t2 - MAX_FUTURE - 1), dict(at_one, result="temporary", reason="time-too-new"))
+        self.assertEqual(self.block(two, t2 - MAX_FUTURE), dict(at_one, result="accepted", tip=blocklib.Header(two[:80]).hash_hex(), height=2))
+        # Core will not start with a tip dated more than 2 hours after its clock.
+        before = self.tips()
+        with self.assertRaises(harness.BadRequest):
+            self.headers([blocklib.Header(bytes.fromhex(rows[9]["hex"])[:80])], t1 - MAX_FUTURE - 100)
+        self.assertEqual(self.tips(), before)
+
+    def test_regtest_in_both_directions(self):
+        genesis = self.h.handle({"op": "chain_reset", "network": "regtest"})["genesis"]
+        a = mine(genesis, NOW + MAX_FUTURE + 1)
+        self.assertEqual(self.headers([a], NOW)["result"], "temporary")
+        self.assertEqual(self.headers([a], NOW + 1)["result"], "accepted")
+        b = mine(a.hash_hex(), NOW + MAX_FUTURE + 2)
+        self.assertEqual(self.headers([b], NOW)["result"], "temporary")
+        self.assertEqual(self.headers([b], NOW + 2)["result"], "accepted")
+
+
 if __name__ == "__main__":
     unittest.main()
