@@ -407,13 +407,13 @@ class Node:
         except (ValueError, blocklib.DecodeError) as e:
             raise BadRequest("bad header: %s" % e)
 
-    def process_headers(self, hdrs, via):
+    def process_headers(self, hdrs, via, now):
         if via not in ("p2p", "rpc"):
             raise BadRequest("via must be p2p or rpc")
-        if not hdrs:
-            return "accepted", None, None
-        # No header of a dropped message reaches Core, so no index names one (PROTOCOL.md section 4.10).
-        if via == "p2p" and not self.headers_message_acceptable(hdrs):
+        dropped = via == "p2p" and bool(hdrs) and not self.headers_message_acceptable(hdrs)
+        # A dropped message never reaches per-header validation.
+        self.set_now(now, () if dropped else hdrs)
+        if dropped:
             return "invalid", "headers-message-rejected", None
         for i, hd in enumerate(hdrs):
             try:
@@ -482,11 +482,7 @@ class Harness:
             if "headers" not in req or "now" not in req:
                 raise BadRequest("headers and now are required")
             hdrs = node.parse_headers(req["headers"])
-            via = req.get("via", "p2p")
-            if via not in ("p2p", "rpc"):
-                raise BadRequest("via must be p2p or rpc")
-            node.set_now(req["now"], hdrs)
-            result, reason, index = node.process_headers(hdrs, via)
+            result, reason, index = node.process_headers(hdrs, req.get("via", "p2p"), req["now"])
             out = {"result": result}
             if reason:
                 out["reason"] = reason

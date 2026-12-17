@@ -420,6 +420,8 @@ class LiveClockTest(unittest.TestCase):
         self.assertEqual(self.block(one, ok), dict(at_one, result="accepted"))
         self.assertEqual(self.block(one, ok), dict(at_one, result="duplicate"))
         self.assertEqual(self.block(one, early), dict(at_one, result="duplicate"))
+        early_batch = [blocklib.Header(one[:80]), mine(at_one["tip"], t1)]
+        self.assertEqual(self.headers(early_batch, early, via="p2p"), dict(REJECTED, best_header=at_one["tip"]))
         self.assertEqual(self.headers([blocklib.Header(one[:80])], early), {"result": "accepted", "best_header": at_one["tip"]})
         self.assertEqual(self.block(two, t2 - MAX_FUTURE - 1), dict(at_one, result="temporary", reason="time-too-new"))
         self.assertEqual(self.block(two, t2 - MAX_FUTURE), dict(at_one, result="accepted", tip=blocklib.Header(two[:80]).hash_hex(), height=2))
