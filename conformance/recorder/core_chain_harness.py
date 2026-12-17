@@ -57,6 +57,7 @@ OPS = ["info", "chain_reset", "chain_process_block", "chain_process_headers", "c
 MIN_BLOCKS_TO_KEEP = 288
 ANTI_DOS_BUFFER = 144
 MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60
+POW_LIMITS = {"regtest": blocklib.REGTEST_POW_LIMIT, "signet": blocklib.SIGNET_POW_LIMIT}
 MAX_MOCKTIME = (1 << 32) - 1  # setmocktime's bound
 # How far the real clock may advance between the harness reading it and Core judging a header.
 REAL_CLOCK_MARGIN = 600
@@ -352,7 +353,7 @@ class Node:
                 if claimed < self.antidos_threshold(info):
                     return "invalid", "too-little-chainwork"
         if not requested:
-            cb = blocklib.check_block(blk)
+            cb = blocklib.check_block(blk, POW_LIMITS[self.network])
             if cb is not None:
                 result, reason = self.submit(raw)
                 if reason not in blocklib.CHECKBLOCK_REASONS:
@@ -386,7 +387,8 @@ class Node:
 
     def headers_message_acceptable(self, hdrs):
         """Whether Core processes a headers message at all (specification chapter 14)."""
-        if not all(blocklib.check_proof_of_work(hd.hash(), hd.bits) for hd in hdrs):
+        pow_limit = POW_LIMITS[self.network]
+        if not all(blocklib.check_proof_of_work(hd.hash(), hd.bits, pow_limit) for hd in hdrs):
             return False
         if not blocklib.headers_continuous(hdrs):
             return False
