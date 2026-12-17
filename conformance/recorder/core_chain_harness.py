@@ -57,6 +57,7 @@ OPS = ["info", "chain_reset", "chain_process_block", "chain_process_headers", "c
 MIN_BLOCKS_TO_KEEP = 288
 ANTI_DOS_BUFFER = 144
 MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60
+POW_LIMITS = {"regtest": blocklib.REGTEST_POW_LIMIT, "signet": blocklib.SIGNET_POW_LIMIT}
 MAX_MOCKTIME = (1 << 32) - 1  # setmocktime's bound
 # How far the real clock may advance between the harness reading it and Core judging a header.
 REAL_CLOCK_MARGIN = 600
@@ -352,7 +353,7 @@ class Node:
                 if claimed < self.antidos_threshold(info):
                     return "invalid", "too-little-chainwork"
         if not requested:
-            cb = blocklib.check_block(blk)
+            cb = blocklib.check_block(blk, POW_LIMITS[self.network])
             if cb is not None:
                 result, reason = self.submit(raw)
                 if reason not in blocklib.CHECKBLOCK_REASONS:
@@ -386,7 +387,8 @@ class Node:
 
     def headers_message_acceptable(self, hdrs):
         """Whether Core processes a headers message at all (specification chapter 14)."""
-        if not all(blocklib.check_proof_of_work(hd.hash(), hd.bits) for hd in hdrs):
+        pow_limit = POW_LIMITS[self.network]
+        if not all(blocklib.check_proof_of_work(hd.hash(), hd.bits, pow_limit) for hd in hdrs):
             return False
         if not blocklib.headers_continuous(hdrs):
             return False
@@ -405,13 +407,13 @@ class Node:
         except (ValueError, blocklib.DecodeError) as e:
             raise BadRequest("bad header: %s" % e)
 
-    def process_headers(self, hdrs, via):
+    def process_headers(self, hdrs, via, now):
         if via not in ("p2p", "rpc"):
             raise BadRequest("via must be p2p or rpc")
-        if not hdrs:
-            return "accepted", None, None
-        # No header of a dropped message reaches Core, so no index names one (PROTOCOL.md section 4.10).
-        if via == "p2p" and not self.headers_message_acceptable(hdrs):
+        dropped = via == "p2p" and bool(hdrs) and not self.headers_message_acceptable(hdrs)
+        # A dropped message never reaches per-header validation.
+        self.set_now(now, () if dropped else hdrs)
+        if dropped:
             return "invalid", "headers-message-rejected", None
         for i, hd in enumerate(hdrs):
             try:
@@ -480,11 +482,7 @@ class Harness:
             if "headers" not in req or "now" not in req:
                 raise BadRequest("headers and now are required")
             hdrs = node.parse_headers(req["headers"])
-            via = req.get("via", "p2p")
-            if via not in ("p2p", "rpc"):
-                raise BadRequest("via must be p2p or rpc")
-            node.set_now(req["now"], hdrs)
-            result, reason, index = node.process_headers(hdrs, via)
+            result, reason, index = node.process_headers(hdrs, req.get("via", "p2p"), req["now"])
             out = {"result": result}
             if reason:
                 out["reason"] = reason

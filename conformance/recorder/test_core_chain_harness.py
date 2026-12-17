@@ -4,6 +4,7 @@ bitcoind. The tests marked live run a real bitcoind and are skipped unless BCS_B
 Run: python3 -m unittest discover -s conformance/recorder
 """
 
+import gzip
 import io
 import json
 import os
@@ -21,6 +22,13 @@ GENESIS_TIME = 1296688602  # regtest, kernel/chainparams.cpp
 NOW = GENESIS_TIME + 86400
 MAX_FUTURE = 2 * 60 * 60
 REJECTED = {"result": "invalid", "reason": "headers-message-rejected"}
+SIGNET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "vectors", "signet", "signet-blocks.jsonl.gz")
+
+
+def signet_rows():
+    """Row 1 is the reset; rows 7 and 11 are the accepted blocks at heights 1 and 2."""
+    with gzip.open(SIGNET) as f:
+        return [json.loads(line) for line in f]
 
 
 class StubNode:
@@ -105,8 +113,16 @@ def mine(prev, time, pow_ok=True):
     raise AssertionError("no nonce found")
 
 
-def headers_request(hdrs, via="p2p"):
-    return {"op": "chain_process_headers", "headers": [hd.raw.hex() for hd in hdrs], "now": NOW, "via": via}
+def signet_headers():
+    """The fixture's headers at heights 1 and 2, and a child of the first whose proof of work is
+    valid only under regtest's limit."""
+    rows = signet_rows()
+    one, two = (blocklib.Header(bytes.fromhex(rows[i]["hex"])[:80]) for i in (7, 11))
+    return one, two, mine(one.hash_hex(), one.time + 1)
+
+
+def headers_request(hdrs, via="p2p", now=NOW):
+    return {"op": "chain_process_headers", "headers": [hd.raw.hex() for hd in hdrs], "now": now, "via": via}
 
 
 class FakeCore:
@@ -114,14 +130,14 @@ class FakeCore:
     chain is `length` blocks of regtest work. submitheader refuses an unknown parent and a time
     too far ahead as Core does, and records every header it is given."""
 
-    def __init__(self, length=1):
+    def __init__(self, length=1, genesis="%064x" % 1):
         self.entries = {}
         prev = None
         for height in range(length):
-            h = "%064x" % (height + 1)
+            h = "%064x" % (height + 1) if height else genesis
             self.entries[h] = {"prev": prev, "height": height, "work": 2 * (height + 1), "active": True}
             prev = h
-        self.genesis, self.tip = "%064x" % 1, prev
+        self.genesis, self.tip = genesis, prev
         self.now = None
         self.submitted = []
 
@@ -162,17 +178,17 @@ class HeadersMessageTest(unittest.TestCase):
     that stores headers; a message Core processes, and every via rpc request, keep the answer
     of the header that failed."""
 
-    def harness_on(self, core):
+    def harness_on(self, core, network="regtest"):
         node = harness.Node.__new__(harness.Node)
-        node.network, node.mocktime, node.call = "regtest", None, core.call
+        node.network, node.mocktime, node.call = network, None, core.call
         h = harness.Harness()
         h.node = node
         return h
 
-    def assert_dropped(self, core, hdrs, best_header):
-        h = self.harness_on(core)
+    def assert_dropped(self, core, hdrs, best_header, network="regtest", now=NOW):
+        h = self.harness_on(core, network)
         before = sorted(core.entries)
-        self.assertEqual(h.handle(headers_request(hdrs)), dict(REJECTED, best_header=best_header))
+        self.assertEqual(h.handle(headers_request(hdrs, now=now)), dict(REJECTED, best_header=best_header))
         self.assertEqual(core.submitted, [])
         self.assertEqual(sorted(core.entries), before)
 
@@ -185,6 +201,16 @@ class HeadersMessageTest(unittest.TestCase):
         a = mine(core.genesis, NOW)
         self.assert_dropped(core, [mine(core.genesis, NOW, pow_ok=False)], core.genesis)
         self.assert_dropped(core, [a, mine(a.hash_hex(), NOW, pow_ok=False)], core.genesis)
+
+    def test_signet_target_above_the_limit(self):
+        one, two, easy = signet_headers()
+        core = FakeCore(genesis=one.prev_hex())
+        core.now = two.time
+        self.assert_dropped(core, [one, easy], core.genesis, "signet", easy.time)
+        self.assert_dropped(core, [mine(core.genesis, one.time)], core.genesis, "signet", one.time)
+        # Targets equal to the limit are within it.
+        self.assertEqual(self.harness_on(core, "signet").handle(headers_request([one, two], now=two.time)),
+                         {"result": "accepted", "best_header": two.hash_hex()})
 
     def test_discontinuous(self):
         core = FakeCore()
@@ -236,9 +262,9 @@ class LiveHeadersMessageTest(unittest.TestCase):
     def tips(self):
         return self.h.handle({"op": "chain_tips"})["tips"]
 
-    def assert_dropped(self, hdrs, best_header):
+    def assert_dropped(self, hdrs, best_header, now=NOW):
         before = self.tips()
-        self.assertEqual(self.h.handle(headers_request(hdrs)), dict(REJECTED, best_header=best_header))
+        self.assertEqual(self.h.handle(headers_request(hdrs, now=now)), dict(REJECTED, best_header=best_header))
         for hd in hdrs:
             self.assertIsNone(self.h.node.header(hd.hash_hex()), "header %s was stored" % hd.hash_hex())
         self.assertEqual(self.tips(), before)
@@ -254,6 +280,16 @@ class LiveHeadersMessageTest(unittest.TestCase):
         for name, hdrs in cases.items():
             with self.subTest(name):
                 self.assert_dropped(hdrs, self.genesis)
+
+    def test_signet_target_above_the_limit(self):
+        genesis = self.h.handle(dict(signet_rows()[1], op="chain_reset"))["genesis"]
+        one, two, easy = signet_headers()
+        self.assert_dropped([one, easy], genesis, easy.time)
+        # An operator's submission still gets Core's own answer for the header that failed.
+        self.assertEqual(self.h.handle(headers_request([mine(genesis, one.time)], "rpc", one.time)),
+                         {"result": "invalid", "reason": "high-hash", "index": 0, "best_header": genesis})
+        self.assertEqual(self.h.handle(headers_request([one, two], now=two.time)),
+                         {"result": "accepted", "best_header": two.hash_hex()})
 
     def test_insufficient_work(self):
         self.h.node.set_now(NOW)
@@ -344,9 +380,6 @@ class RegtestClockTest(unittest.TestCase):
             self.assertEqual(core.now, now)
 
 
-SIGNET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "vectors", "signet", "signet-blocks.jsonl.gz")
-
-
 @unittest.skipUnless(os.path.isfile(harness.BITCOIND), "no bitcoind at %s; set BCS_BITCOIND" % harness.BITCOIND)
 class LiveClockTest(unittest.TestCase):
     """The event clock against Bitcoin Core v32.1 on both networks."""
@@ -365,9 +398,7 @@ class LiveClockTest(unittest.TestCase):
         return self.h.handle({"op": "chain_tips"})["tips"]
 
     def test_signet(self):
-        import gzip
-        with gzip.open(SIGNET) as f:
-            rows = [json.loads(line) for line in f]
+        rows = signet_rows()
         unsigned, one, two = (bytes.fromhex(rows[i]["hex"]) for i in (3, 7, 11))
         t1, t2 = (blocklib.Header(b[:80]).time for b in (one, two))
         genesis = self.h.handle(dict(rows[1], op="chain_reset"))["genesis"]
@@ -389,6 +420,8 @@ class LiveClockTest(unittest.TestCase):
         self.assertEqual(self.block(one, ok), dict(at_one, result="accepted"))
         self.assertEqual(self.block(one, ok), dict(at_one, result="duplicate"))
         self.assertEqual(self.block(one, early), dict(at_one, result="duplicate"))
+        early_batch = [blocklib.Header(one[:80]), mine(at_one["tip"], t1)]
+        self.assertEqual(self.headers(early_batch, early, via="p2p"), dict(REJECTED, best_header=at_one["tip"]))
         self.assertEqual(self.headers([blocklib.Header(one[:80])], early), {"result": "accepted", "best_header": at_one["tip"]})
         self.assertEqual(self.block(two, t2 - MAX_FUTURE - 1), dict(at_one, result="temporary", reason="time-too-new"))
         self.assertEqual(self.block(two, t2 - MAX_FUTURE), dict(at_one, result="accepted", tip=blocklib.Header(two[:80]).hash_hex(), height=2))

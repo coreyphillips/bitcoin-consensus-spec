@@ -26,6 +26,7 @@ MAX_MONEY = 21_000_000 * 100_000_000
 MINIMUM_WITNESS_COMMITMENT = 38
 WITNESS_COMMITMENT_PREFIX = bytes([0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed])
 REGTEST_POW_LIMIT = int("7f" + "ff" * 31, 16)  # kernel/chainparams.cpp, CRegTestParams
+SIGNET_POW_LIMIT = int("00000377ae" + "00" * 27, 16)  # SigNetParams, whatever the challenge
 U256 = (1 << 256) - 1
 
 # Reject reasons produced by CheckBlock (and the CheckTransaction calls it makes).
